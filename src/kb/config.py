@@ -26,15 +26,15 @@ tx_log_preallocate = false               # true: Neo4j's 256 MiB empty log per d
 [scopes]                                 # name = absolute path; cwd inside -> that scope
 # my-project = "~/projects/my-project"
 
-[sources.odoo]
+[sources.odoo.default]                   # one table per Odoo: [sources.odoo.<name>]
 enabled = false
 url = ""                                 # https://odoo.example.com
 database = ""
 username = ""                            # the RPC login (may be a service account)
 assignee_login = ""                      # whose tasks to pull; empty = the RPC user
-password_file = "~/.config/kb/odoo-auth" # one line, 0600
+password_file = "~/.config/kb/odoo-auth" # one line, 0600; one file per source
 project_id = 0                           # 0 = every project
-scope = ""                               # kb scope the synced tasks get
+scope = ""                               # kb scope the synced tasks get, one source per scope
 timeout = 10                             # seconds per RPC call
 
 [calendar]
@@ -58,6 +58,10 @@ budget_lines = 200                       # kb index prints at most this many lin
 [backup]
 dir = "~/kb-backups"
 """
+
+
+# the name the flat [sources.odoo] table of the configs before named sources loads as
+LEGACY_SOURCE = "default"
 
 
 class ConfigError(Exception):
@@ -86,7 +90,7 @@ class Neo4j:
 
 @dataclass(frozen=True)
 class OdooSource:
-    """``[sources.odoo]``: connection, project filter, target scope."""
+    """``[sources.odoo.<name>]``: connection, project filter, target scope."""
 
     enabled: bool
     url: str
@@ -101,9 +105,13 @@ class OdooSource:
 
 @dataclass(frozen=True)
 class Sources:
-    """``[sources]``."""
+    """``[sources]``: the Odoo sources by name, in file order."""
 
-    odoo: OdooSource
+    odoo: dict[str, OdooSource]
+
+    def enabled_odoo(self) -> dict[str, OdooSource]:
+        """The enabled Odoo sources by name."""
+        return {name: source for name, source in self.odoo.items() if source.enabled}
 
 
 @dataclass(frozen=True)
@@ -188,25 +196,85 @@ def expand(value: str, home: Path) -> Path:
 
 
 def load(path: Path | None = None, home: Path | None = None) -> Config:
-    """Defaults merged with the user file; a missing file yields the defaults."""
+    """Defaults merged with the user file; a missing file yields the defaults.
+
+    ``[sources.odoo]`` is the exception: the user's sources replace the default's disabled
+    ``default`` placeholder, and each one takes the keys it leaves out from it.
+    """
     home = home or Path.home()
     path = path or config_path(home)
     data = tomllib.loads(DEFAULT_TOML)
+    template = data["sources"]["odoo"][LEGACY_SOURCE]
     if path.exists():
         try:
             user = tomllib.loads(path.read_text())
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"{path}: {exc}") from exc
         data = _merge(data, user)
+        mine = user.get("sources")
+        if isinstance(mine, dict) and "odoo" in mine:
+            data["sources"]["odoo"] = mine["odoo"]
+    legacy = False
+    sources = data.get("sources")
+    if isinstance(sources, dict) and "odoo" in sources:
+        sources["odoo"], legacy = _odoo_sources(sources["odoo"], template, home)
     cfg = _build(Config, data, home, "")
-    odoo_scope = cfg.sources.odoo.scope
-    # a stale scope in a disabled section must not break every other command
-    if cfg.sources.odoo.enabled and odoo_scope and odoo_scope not in ("global", *cfg.scopes):
-        raise ConfigError(
-            f"sources.odoo.scope: {odoo_scope!r} is not global or a [scopes] name "
-            f"({', '.join(cfg.scopes) or 'none configured'})"
-        )
+    _check_odoo_scopes(cfg, legacy=legacy)
     return cfg
+
+
+def _odoo_sources(raw: Any, template: dict[str, Any], home: Path) -> tuple[Any, bool]:
+    """``[sources.odoo]`` as ``{name: OdooSource}``, and whether it was the legacy flat table.
+
+    Named tables (``[sources.odoo.<name>]``) are one source each; a flat table, the one source
+    of the configs before named sources, loads as the source ``default``. Keys of one source
+    beside named tables are an error: which source would they belong to?
+    """
+    if not isinstance(raw, dict):
+        return raw, False  # _build names the type error
+    flat = [key for key, value in raw.items() if not isinstance(value, dict)]
+    named = [key for key, value in raw.items() if isinstance(value, dict)]
+    if flat and named:
+        raise ConfigError(
+            f"sources.odoo: the key {flat[0]!r} sits beside the named source {named[0]!r}; "
+            "move it into a [sources.odoo.<name>] table"
+        )
+    if flat:
+        return {
+            LEGACY_SOURCE: _build(OdooSource, _merge(template, raw), home, "sources.odoo.")
+        }, True
+    return {
+        name: _build(OdooSource, _merge(template, table), home, f"sources.odoo.{name}.")
+        for name, table in raw.items()
+    }, False
+
+
+def _source_key(name: str, *, legacy: bool = False) -> str:
+    """The config key of a source, as the user wrote it: ``sources.odoo[.<name>]``."""
+    return "sources.odoo" if legacy else f"sources.odoo.{name}"
+
+
+def _check_odoo_scopes(cfg: Config, *, legacy: bool) -> None:
+    """Every enabled source has ``global`` or a ``[scopes]`` name as its scope, its own one.
+
+    A disabled source is not checked: a stale scope in it must not break every other command.
+    """
+    bound: dict[str, str] = {}
+    for name, source in cfg.sources.enabled_odoo().items():
+        key = _source_key(name, legacy=legacy)
+        if not source.scope:
+            raise ConfigError(f"{key}.scope is not set: global or a [scopes] name")
+        if source.scope not in ("global", *cfg.scopes):
+            raise ConfigError(
+                f"{key}.scope: {source.scope!r} is not global or a [scopes] name "
+                f"({', '.join(cfg.scopes) or 'none configured'})"
+            )
+        if source.scope in bound:
+            raise ConfigError(
+                f"{key}.scope: {source.scope!r} is already the scope of "
+                f"{_source_key(bound[source.scope])}; one enabled source per scope"
+            )
+        bound[source.scope] = name
 
 
 def dump_toml(cfg: Config) -> str:
@@ -241,6 +309,8 @@ def _build[T](cls: type[T], data: dict[str, Any], home: Path, prefix: str) -> T:
 
 def _coerce(hint: Any, value: Any, home: Path, key: str) -> Any:
     if dataclasses.is_dataclass(hint):
+        if isinstance(value, hint):  # built ahead, as the Odoo sources are
+            return value
         if not isinstance(value, dict):
             raise _type_error(key, "table", value)
         return _build(hint, value, home, f"{key}.")
@@ -294,7 +364,7 @@ def _emit(table: dict[str, Any], prefix: str, lines: list[str]) -> None:
     lines.extend(f"{_toml_key(k)} = {_toml_value(v)}" for k, v in scalars.items())
     for k, v in subtables.items():
         lines.append("")
-        _emit(v, f"{prefix}.{k}" if prefix else k, lines)
+        _emit(v, f"{prefix}.{_toml_key(k)}" if prefix else _toml_key(k), lines)
 
 
 def _toml_key(key: str) -> str:

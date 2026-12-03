@@ -143,10 +143,10 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | `scopes` | empty | project name to directory, the map behind the scope view; `kb scope add NAME` registers the current directory |
 | `calendar.country` | `PH` | whose public holidays are not working days |
 | `escalation.*` | 14/7/2 calendar days, 5/10/15 working days | when each schedule starts speaking up |
-| `sources.odoo.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them |
+| `sources.odoo.<name>.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them; one source per Odoo, each bound to a scope |
 | `neo4j.tx_log_preallocate` | `false` | `true` restores Neo4j's 256 MiB of empty space per transaction log |
 
-Every key, the Odoo source and the per-record overrides are in
+Every key, the Odoo sources and the per-record overrides are in
 [docs/configuration.md](docs/configuration.md).
 
 ## Backups
@@ -170,7 +170,7 @@ resolve. Recipes in [docs/migration.md](docs/migration.md).
 ## More
 
 - [docs/model.md](docs/model.md) — records, tags, duplicates, schedules, urgency, sessions
-- [docs/configuration.md](docs/configuration.md) — every config key, `.kb/tags.toml`, the Odoo source
+- [docs/configuration.md](docs/configuration.md) — every config key, `.kb/tags.toml`, the Odoo sources
 - [docs/install.md](docs/install.md) — what is written where, upgrading, footprint
 - [docs/migration.md](docs/migration.md) — importing a markdown memory
 - [docs/adr/](docs/adr/) — why the hard-to-reverse choices were made

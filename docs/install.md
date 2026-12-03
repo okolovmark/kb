@@ -21,7 +21,7 @@ when the unit or conf changed.
 | --- | --- |
 | `~/.config/kb/config.toml` | default config, written only if absent |
 | `~/.config/kb/neo4j-auth` | `neo4j:<password>`, generated on the first run, 0600 |
-| `~/.config/kb/odoo-auth` | the Odoo password, one line, 0600; written by hand when `[sources.odoo]` is enabled |
+| `~/.config/kb/odoo-auth` | the Odoo password, one line, 0600; written by hand when an Odoo source is enabled (a second source names a file of its own) |
 | `~/.config/systemd/user/neo4j-kb.service` | `ExecStart=<neo4j store path>/bin/neo4j console`, `Environment=NEO4J_CONF=<conf dir>`, `SuccessExitStatus=143`, `WantedBy=default.target` |
 | `~/.local/share/kb/neo4j/conf/` | rendered `neo4j.conf` (package defaults + kb keys) and the package `server-logs.xml`, `user-logs.xml` |
 | `~/.local/share/kb/neo4j/{data,logs,run,import,plugins}` | the writable `server.directories.*`, 0700; tx logs under `data/transactions` |

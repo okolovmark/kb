@@ -1,6 +1,10 @@
 """kb sync odoo: pull my open project.task rows over JSON-RPC (stdlib urllib) into Task records,
 with what the task's agent layer offers where the Odoo has it: modules and type as tags, the
-parent and the blockers as links, the brief, the estimate and the open question rows."""
+parent and the blockers as links, the brief, the estimate and the open question rows.
+
+Each source (``[sources.odoo.<name>]``) owns the odoo tasks of its scope and no others: what one
+sync reads, matches, closes and reports stays inside its scope, and its outcome has a status
+record of its own."""
 
 import datetime as dt
 import json
@@ -16,9 +20,11 @@ from neo4j import ManagedTransaction
 
 from kb import records, similar, tags
 from kb.calendar import local_date
-from kb.config import Config, OdooSource
+from kb.config import LEGACY_SOURCE, Config, OdooSource
 
-META_NAME = "odoo_sync"
+# the one status record of the configs before named sources: the status of the source
+# `default` (what a flat [sources.odoo] loads as) until that source's first run renames it
+LEGACY_META_NAME = "odoo_sync"
 UNTRACKED_SHOWN = 8
 # what every Odoo has
 TASK_FIELDS = ["id", "name", "stage_id", "date_assign", "date_deadline", "create_date"]
@@ -115,10 +121,11 @@ class SyncResult:
             "changes": [c.to_json() for c in self.changes],
         }
 
-    def summary(self, *, previous_untracked: int | None) -> list[str]:
-        """One line of counts; the untracked list (capped) only when its size changed."""
+    def summary(self, *, previous_untracked: int | None, label: str = "") -> list[str]:
+        """One line of counts; the untracked list (capped) only when its size changed.
+        *label* names the source (`` (<name>)``) when more than one is enabled."""
         lines = [
-            f"odoo: {self.count} open tasks, {len(self.created)} new, "
+            f"odoo{label}: {self.count} open tasks, {len(self.created)} new, "
             f"{len(self.updated)} updated, {len(self.closed)} closed"
         ]
         if self.skipped:
@@ -135,7 +142,9 @@ class SyncResult:
         lines += [d.line() for d in self.duplicates]
         return lines
 
-    def dry_run(self, *, previous_untracked: int | None) -> tuple[list[str], dict[str, Any]]:
+    def dry_run(
+        self, *, previous_untracked: int | None, label: str = ""
+    ) -> tuple[list[str], dict[str, Any]]:
         """Text lines and JSON of a dry run. The records it would create were rolled back with
         their ids, which the next write hands out again: a new record is named by its key,
         never by its id, and a duplicate hint says to promote the thread before a real sync."""
@@ -155,7 +164,8 @@ class SyncResult:
             f"kb promote {d.old.id} {d.key} before a real sync creates it"
             for d in self.duplicates
         ]
-        counts = self.summary(previous_untracked=previous_untracked)[: -len(hints) or None]
+        counts = self.summary(previous_untracked=previous_untracked, label=label)
+        counts = counts[: -len(hints) or None]
         order = {"new": 0, "updated": 1, "closed": 2}
         lines = [
             "dry run: nothing written",
@@ -339,7 +349,7 @@ def _date(value: Any, cfg: Config) -> dt.date | None:
 
 
 def desired_props(
-    row: dict[str, Any], cfg: Config, vocab: tags.Vocabulary | None = None
+    row: dict[str, Any], cfg: Config, source: OdooSource, vocab: tags.Vocabulary | None = None
 ) -> dict[str, Any]:
     """The Task properties one Odoo row maps to; the title is cut to the record limit.
 
@@ -347,7 +357,6 @@ def desired_props(
     what an earlier run stored: ``tags`` (with ``tag_kinds``, the kinds of tag the row speaks
     for), ``brief``, ``estimate``, ``open_questions``, ``parent``, ``blockers``.
     """
-    odoo = cfg.sources.odoo
     key = row.get("key") or str(row["id"])
     stage = row.get("stage_id")
     stage_name = stage[1] if isinstance(stage, list) and len(stage) > 1 else None
@@ -365,7 +374,7 @@ def desired_props(
         "anchor": anchor,
         "days": "work",
         "stage": stage_name,
-        "body": f"{odoo.url.rstrip('/')}/web#id={row['id']}&model=project.task&view_type=form",
+        "body": f"{source.url.rstrip('/')}/web#id={row['id']}&model=project.task&view_type=form",
     }
     if "module_names" in row or "task_type" in row:
         props["tags"], props["tag_kinds"] = row_tags(row, vocab)
@@ -457,11 +466,14 @@ def upsert(
     tx: ManagedTransaction,
     rows: list[dict[str, Any]],
     cfg: Config,
+    source: OdooSource,
+    *,
     at: dt.datetime,
     session: str | None,
 ) -> SyncResult:
     """Create/update Task records per row; odoo tasks the sync has seen before and that vanished
-    from the result are closed.
+    from the result are closed. Only the odoo tasks of the source's scope take part: two
+    sources never match, close or report each other's records, even on one numeric id.
 
     A row matches every existing odoo Task whose ``external_id`` is the key or the Odoo id
     (several state.md items can point at one ticket); each gets the schedule update and its
@@ -472,12 +484,12 @@ def upsert(
     with ``source = odoo`` the sync has never seen (promoted, migrated) are left alone and
     reported.
     """
-    odoo = cfg.sources.odoo
-    if not odoo.scope:
-        raise SyncError("sources.odoo.scope is not set")
-    vocab = _vocabulary(cfg, odoo.scope)
+    scope = source.scope
+    if not scope:
+        raise SyncError("the source's scope is not set")
+    vocab = _vocabulary(cfg, scope)
     result = SyncResult(count=len(rows))
-    existing = _odoo_tasks(tx)
+    existing = _odoo_tasks(tx, scope)
     by_external: dict[str, list[records.Record]] = {}
     for rec in existing:
         if rec.external_id is not None:
@@ -492,7 +504,7 @@ def upsert(
     created: dict[int, Change] = {}
     for row in rows:
         try:
-            props = desired_props(row, cfg, vocab)
+            props = desired_props(row, cfg, source, vocab)
         except (records.RecordError, KeyError, ValueError) as exc:
             result.skipped.append(f"{row.get('id', '?')} ({exc})")
             # Odoo still lists the task: its records stay as they are, neither refreshed nor
@@ -508,16 +520,14 @@ def upsert(
             if rec.id not in matched
         ]
         if not group:
-            rec = _create(tx, props, cfg, at, session)
+            rec = _create(tx, props, scope, at, session)
             by_odoo[row["id"]] = [rec]
             result.created.append(rec.id)
             created[rec.id] = Change(
                 rec.id, props["external_id"], rec.title, "new", describe_new(props)
             )
             corpus = corpus or similar.Corpus.load(tx)
-            _check_duplicate(
-                tx, corpus, rec, key=props["external_id"], scope=odoo.scope, result=result
-            )
+            _check_duplicate(tx, corpus, rec, key=props["external_id"], scope=scope, result=result)
             continue
         by_odoo[row["id"]] = group
         for current in group:
@@ -570,7 +580,7 @@ def _close_vanished(
 def _create(
     tx: ManagedTransaction,
     props: dict[str, Any],
-    cfg: Config,
+    scope: str,
     at: dt.datetime,
     session: str | None,
 ) -> records.Record:
@@ -578,7 +588,7 @@ def _create(
     return records.create(
         tx,
         kind="task",
-        scope=cfg.sources.odoo.scope,
+        scope=scope,
         title=props["title"],
         at=at,
         body=props["body"],
@@ -802,24 +812,51 @@ def _check_duplicate(
         result.duplicates.append(Duplicate(rec, found[0].record, key, found[0].similarity))
 
 
-def _odoo_tasks(tx: ManagedTransaction) -> list[records.Record]:
-    rows = tx.run("MATCH (t:Record:Task {source: 'odoo'}) RETURN t ORDER BY t.id")
+def _odoo_tasks(tx: ManagedTransaction, scope: str) -> list[records.Record]:
+    """The odoo tasks of one scope: the records of the source bound to it."""
+    rows = tx.run(
+        "MATCH (t:Record:Task {source: 'odoo', scope: $scope}) RETURN t ORDER BY t.id",
+        scope=scope,
+    )
     return [records.Record.from_node(row["t"]) for row in rows]
+
+
+def meta_name(source: str) -> str:
+    """The status record of one source: ``odoo_sync:<name>``."""
+    return f"{LEGACY_META_NAME}:{source}"
+
+
+def read_status(tx: ManagedTransaction, source: str) -> dict[str, Any] | None:
+    """The outcome of the source's last run, None before its first; the source ``default``
+    reads the legacy record until its first run renames it."""
+    found = records.get_meta(tx, meta_name(source))
+    if found is None and source == LEGACY_SOURCE:
+        found = records.get_meta(tx, LEGACY_META_NAME)
+    return found
 
 
 def write_meta(
     tx: ManagedTransaction,
+    source: str,
     at: dt.datetime,
+    *,
     ok: bool,
     error: str | None,
     count: int | None,
-    *,
     untracked: int | None = None,
 ) -> None:
-    """``(:Meta {name: 'odoo_sync'})``: the outcome of the last run; counts kept when None."""
+    """``(:Meta {name: 'odoo_sync:<source>'})``: the outcome of the last run; counts kept when
+    None. The first run of the source ``default`` takes the legacy record over, counts and all."""
+    if source == LEGACY_SOURCE:
+        tx.run(
+            "MATCH (m:Meta {name: $legacy}) "
+            "WHERE NOT EXISTS { MATCH (:Meta {name: $name}) } SET m.name = $name",
+            legacy=LEGACY_META_NAME,
+            name=meta_name(source),
+        )
     props: dict[str, Any] = {"at": at, "ok": ok, "error": error}
     if count is not None:
         props["count"] = count
     if untracked is not None:
         props["untracked"] = untracked
-    records.set_meta(tx, META_NAME, **props)
+    records.set_meta(tx, meta_name(source), **props)

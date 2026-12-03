@@ -38,7 +38,16 @@ from kb import (
     tags,
     urgency,
 )
-from kb.config import Config, ConfigError, config_path, dump_toml, load, render_default, to_plain
+from kb.config import (
+    Config,
+    ConfigError,
+    OdooSource,
+    config_path,
+    dump_toml,
+    load,
+    render_default,
+    to_plain,
+)
 from kb.paths import Paths, neo4j_package, neo4j_version
 from kb.runner import Runner, SubprocessRunner, format_process_error
 
@@ -639,6 +648,22 @@ def view_scopes(cfg: Config, flag: str | None) -> tuple[list[str] | None, str]:
     if scope == "global":
         return ["global"], "global"
     return [scope, "global"], scope
+
+
+def odoo_sources_of_view(
+    cfg: Config, scopes: list[str] | None, label: str
+) -> dict[str, OdooSource]:
+    """The enabled Odoo sources a view speaks for: the one bound to its scope, every one in the
+    view of all scopes."""
+    enabled = cfg.sources.enabled_odoo()
+    if scopes is None:
+        return enabled
+    return {name: source for name, source in enabled.items() if source.scope == label}
+
+
+def odoo_label(cfg: Config, source: str) -> str:
+    """`` (<name>)`` after ``odoo`` in a line about one source, once more than one is enabled."""
+    return f" ({source})" if len(cfg.sources.enabled_odoo()) > 1 else ""
 
 
 def write_scope(cfg: Config, flag: str | None) -> str:
@@ -1523,11 +1548,14 @@ def standup(
         scopes, label = view_scopes(cfg, scope_flag)
         today = calendar.today(cfg)
         at = calendar.now(cfg)
+        sources = odoo_sources_of_view(cfg, scopes, label)
 
         def work(
             tx: ManagedTransaction,
-        ) -> tuple[dict[str, Any] | None, list[records.Assessment], list[records.Record]]:
-            meta = records.get_meta(tx, sync_odoo.META_NAME)
+        ) -> tuple[
+            dict[str, dict[str, Any] | None], list[records.Assessment], list[records.Record]
+        ]:
+            statuses = {source: sync_odoo.read_status(tx, source) for source in sources}
             tasks = [t for t in records.open_tasks(tx, scopes) if t.sched != "once"]
             rows = records.assess(tx, tasks, today=today, cfg=cfg, at=at, session=app.session)
             if record_shown:
@@ -1541,9 +1569,9 @@ def standup(
                 if sessions_line
                 else []
             )
-            return meta, rows, pending
+            return statuses, rows, pending
 
-        meta, rows, pending = app.write(work)
+        statuses, rows, pending = app.write(work)
     except (click.ClickException, Neo4jError, DriverError, OSError, ValueError) as exc:
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
         if app.as_json:
@@ -1555,13 +1583,21 @@ def standup(
     quiet = sum(1 for r in rows if r.level == urgency.WHISPER) if min_level > urgency.WHISPER else 0
     # every open task below normal, listed or not: what the panes fold under "others"
     others = sum(1 for r in rows if r.level < urgency.NORMAL)
-    failed = meta is not None and meta.get("ok") is False
+    shown_status = {
+        source: {**status, "source": source, "at": stamp(status.get("at"))}
+        for source, status in statuses.items()
+        if status is not None
+    }
+    failed = [status for status in shown_status.values() if status.get("ok") is False]
     if app.as_json:
+        # odoo: the status of the one source the view shows; odoo_sources: every one it shows
+        only = next(iter(statuses)) if len(statuses) == 1 else None
         app.emit(
             {
                 "date": today.isoformat(),
                 "scope": label,
-                "odoo": {**meta, "at": stamp(meta.get("at"))} if meta else None,
+                "odoo": shown_status.get(only) if only else None,
+                "odoo_sources": list(shown_status.values()),
                 "tasks": [
                     {
                         "id": r.task.id,
@@ -1591,8 +1627,11 @@ def standup(
         )
         return
     lines = [f"kb {name} {today} ({label})"]
-    if failed:
-        lines.append(f"Odoo: sync failed, data as of {stamp(meta.get('at'))}: {meta.get('error')}")
+    lines += [
+        f"Odoo{odoo_label(cfg, status['source'])}: sync failed, data as of {status['at']}: "
+        f"{status.get('error')}"
+        for status in failed
+    ]
     lines += [f"[{r.task.id}] L{r.level} {r.name}  {r.task.title}  · {r.reason}" for r in shown]
     if quiet:
         lines.append(f"+{quiet} quiet (whisper), kb next")
@@ -2377,35 +2416,80 @@ class _DryRun(Exception):  # noqa: N818 - a rollback carrying its result, not an
         self.previous_untracked = previous_untracked
 
 
-@sync.command("odoo", help="Upsert my open Odoo tasks as Task records; exit 0 on any failure.")
+@sync.command(
+    "odoo",
+    help="Upsert my open Odoo tasks as Task records, from the source bound to the cwd scope; "
+    "exit 0 on any failure.",
+)
 @click.option(
     "--dry-run",
     is_flag=True,
     help="Print what one sync would change, record by record, and write nothing.",
 )
+@click.option("--scope", "scope_flag", help="The source bound to this scope; default: the cwd's.")
+@click.option("--all", "every", is_flag=True, help="Every enabled source, one after the other.")
 @json_option
 @pass_app
-def sync_odoo_cmd(app: App, dry_run: bool) -> None:
-    """[sources.odoo] disabled: silent. Failure: Meta ok=false, one stderr line, exit 0. A dry
-    run reads Odoo, runs the whole upsert in a transaction it rolls back, and records nothing,
-    not even a failure."""
-    at = calendar.now(app.cfg)
+def sync_odoo_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) -> None:
+    """The enabled source bound to the cwd scope (``--scope``'s): none is silent, as the session
+    hook runs this in every project. ``--all``: every enabled source. Per source, a failure is
+    Meta ok=false and one stderr line, the next source still runs, and the exit is 0. A dry run
+    reads Odoo, runs the whole upsert in a transaction it rolls back, and records nothing, not
+    even a failure."""
+    if every and scope_flag:
+        raise click.UsageError("--all and --scope are exclusive")
+    cfg = app.cfg
+    at = calendar.now(cfg)
+    chosen = cfg.sources.enabled_odoo()
+    if not every:
+        scope = resolve_scope(cfg, scope_flag)
+        chosen = {name: source for name, source in chosen.items() if source.scope == scope}
+        if not chosen and scope_flag:
+            click.echo(f"kb sync odoo: no enabled source has the scope {scope_flag!r}", err=True)
+    outcomes = [
+        _sync_source(app, name, source, at, dry_run=dry_run) for name, source in chosen.items()
+    ]
+    if app.as_json:
+        if every:
+            app.emit({"sources": [data for _, data in outcomes]}, "")
+        else:
+            for lines, data in outcomes:
+                if lines is not None:  # a failure said so on stderr, as before
+                    app.emit(data, "")
+        return
+    text = "\n".join(line for lines, _ in outcomes for line in lines or [])
+    if text:
+        click.echo(text)
+
+
+def _sync_source(
+    app: App, name: str, source: OdooSource, at: dt.datetime, *, dry_run: bool
+) -> tuple[list[str] | None, dict[str, Any]]:
+    """One source's sync: its summary lines and JSON. A failure gives None for the lines and
+    the error in the JSON, after Meta ok=false (not in a dry run) and one stderr line."""
+    cfg = app.cfg
+    label = odoo_label(cfg, name)
+    tag = {"source": name, "scope": source.scope}
     rows: list[dict[str, Any]] | None = None
     try:
-        cfg = app.cfg
-        odoo = cfg.sources.odoo
-        if not odoo.enabled:
-            return
-        password = sync_odoo.read_password(odoo.password_file)
-        rows = sync_odoo.fetch_tasks(odoo, password)
+        password = sync_odoo.read_password(source.password_file)
+        rows = sync_odoo.fetch_tasks(source, password)
         fetched = rows
 
         def work(tx: ManagedTransaction) -> tuple[sync_odoo.SyncResult, int | None]:
-            previous = records.get_meta(tx, sync_odoo.META_NAME) or {}
-            result = sync_odoo.upsert(tx, fetched, cfg, at, app.session)
+            previous = sync_odoo.read_status(tx, name) or {}
+            result = sync_odoo.upsert(tx, fetched, cfg, source, at=at, session=app.session)
             if dry_run:
                 raise _DryRun(result, previous.get("untracked"))
-            sync_odoo.write_meta(tx, at, True, None, len(fetched), untracked=len(result.untracked))
+            sync_odoo.write_meta(
+                tx,
+                name,
+                at,
+                ok=True,
+                error=None,
+                count=len(fetched),
+                untracked=len(result.untracked),
+            )
             return result, previous.get("untracked")
 
         try:
@@ -2422,20 +2506,24 @@ def sync_odoo_cmd(app: App, dry_run: bool) -> None:
     ) as exc:
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
         if not dry_run:
-            _record_sync_failure(app, at, message, len(rows) if rows is not None else None)
-        click.echo(f"kb sync odoo: {message}", err=True)
-        return
+            _record_sync_failure(app, name, at, message, len(rows) if rows is not None else None)
+        click.echo(f"kb sync odoo{label}: {message}", err=True)
+        return None, {**tag, "error": message}
     if dry_run:
-        lines, data = result.dry_run(previous_untracked=previous_untracked)
-        app.emit(data, "\n".join(lines))
-        return
-    app.emit(result.to_json(), "\n".join(result.summary(previous_untracked=previous_untracked)))
+        lines, data = result.dry_run(previous_untracked=previous_untracked, label=label)
+        return lines, {**tag, **data}
+    lines = result.summary(previous_untracked=previous_untracked, label=label)
+    return lines, {**tag, **result.to_json()}
 
 
-def _record_sync_failure(app: App, at: dt.datetime, error: str, count: int | None) -> None:
+def _record_sync_failure(
+    app: App, source: str, at: dt.datetime, error: str, count: int | None
+) -> None:
     """Meta ok=false with the error; ``count`` only when the rows were fetched. Best effort."""
     with contextlib.suppress(click.ClickException, Neo4jError, DriverError, OSError, ValueError):
-        app.write(lambda tx: sync_odoo.write_meta(tx, at, False, error, count))
+        app.write(
+            lambda tx: sync_odoo.write_meta(tx, source, at, ok=False, error=error, count=count)
+        )
 
 
 # --- index ------------------------------------------------------------------------------
