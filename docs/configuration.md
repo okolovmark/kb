@@ -164,7 +164,7 @@ is none), and `--all` syncs every enabled source, one after the other; a source 
 syncs only through these two. With more than one source enabled, each line names its source:
 `odoo (warehouse): 4 open tasks, …`. Under `--json` a sync prints the result of its source with
 `source` and `scope`; `--all` prints `{"sources": [...]}`, a failed source as `{"source",
-"scope", "error"}`.
+"scope", "error"}`. Reasoning: [adr/0010](adr/0010-one-odoo-source-per-scope.md).
 
 A sync logs in over JSON-RPC (`common.login`; with `assignee_login` set a `res.users`
 `search_read` on that login gives the uid, else the RPC user's own; then `object.execute_kw` on
