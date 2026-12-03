@@ -17,8 +17,9 @@ timezone = "Asia/Manila"   # my own comment
 acme-erp = "~/projects/acme-erp"
 # old-thing = "~/projects/old"
 
-[sources.odoo]
+[sources.odoo.acme]
 enabled = false
+scope = "acme-erp"
 """
 
 

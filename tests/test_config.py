@@ -18,15 +18,18 @@ def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
     assert cfg.neo4j.start_timeout == 30
     assert cfg.neo4j.heap_max == "512m"
     assert cfg.scopes == {}
-    assert cfg.sources.odoo.enabled is False
-    assert cfg.sources.odoo.url == ""
-    assert cfg.sources.odoo.database == ""
-    assert cfg.sources.odoo.username == ""
-    assert cfg.sources.odoo.assignee_login == ""
-    assert cfg.sources.odoo.password_file == tmp_path / ".config" / "kb" / "odoo-auth"
-    assert cfg.sources.odoo.project_id == 0
-    assert cfg.sources.odoo.scope == ""
-    assert cfg.sources.odoo.timeout == 10
+    assert list(cfg.sources.odoo) == ["default"]
+    odoo = cfg.sources.odoo["default"]
+    assert odoo.enabled is False
+    assert odoo.url == ""
+    assert odoo.database == ""
+    assert odoo.username == ""
+    assert odoo.assignee_login == ""
+    assert odoo.password_file == tmp_path / ".config" / "kb" / "odoo-auth"
+    assert odoo.project_id == 0
+    assert odoo.scope == ""
+    assert odoo.timeout == 10
+    assert cfg.sources.enabled_odoo() == {}
     assert cfg.index.budget_lines == 200
     assert cfg.calendar.country == "PH"
     assert cfg.calendar.extra_days_off == ()
@@ -65,7 +68,9 @@ def test_override_file_and_tilde_expansion(tmp_path: Path) -> None:
         '[neo4j]\nbolt_port = 17687\ndata_dir = "~/kbdata"\n'
         '[scopes]\nproject-16 = "~/projects/project-16"\nabs = "/srv/x"\n'
         '[calendar]\nextra_days_off = ["2026-12-24"]\n'
-        "[sources.odoo]\nenabled = true\n"
+        '[sources.odoo.work]\nenabled = true\nscope = "project-16"\n'
+        '[sources.odoo.side]\nurl = "https://odoo.example.org"\n'
+        'password_file = "~/.config/kb/odoo-auth-side"\n'
     )
     cfg = load(path=file, home=tmp_path)
     assert cfg.neo4j.bolt_port == 17687
@@ -76,22 +81,85 @@ def test_override_file_and_tilde_expansion(tmp_path: Path) -> None:
         "abs": Path("/srv/x"),
     }
     assert cfg.calendar.extra_days_off == ("2026-12-24",)
-    assert cfg.sources.odoo.enabled is True
+    # the user's sources replace the default placeholder; each takes the keys it omits from it
+    assert list(cfg.sources.odoo) == ["work", "side"]
+    work, side = cfg.sources.odoo["work"], cfg.sources.odoo["side"]
+    assert (work.enabled, work.scope, work.timeout) == (True, "project-16", 10)
+    assert work.password_file == tmp_path / ".config" / "kb" / "odoo-auth"
+    assert (side.enabled, side.url, side.scope) == (False, "https://odoo.example.org", "")
+    assert side.password_file == tmp_path / ".config" / "kb" / "odoo-auth-side"
+    assert list(cfg.sources.enabled_odoo()) == ["work"]
+
+
+def test_a_flat_odoo_table_still_loads_as_the_source_default(tmp_path: Path) -> None:
+    """The one [sources.odoo] of the configs before named sources keeps working unchanged."""
+    file = tmp_path / "config.toml"
+    file.write_text(
+        '[scopes]\nproj = "/srv/proj"\n'
+        '[sources.odoo]\nenabled = true\nurl = "https://odoo.example.com"\nscope = "proj"\n'
+    )
+    cfg = load(path=file, home=tmp_path)
+    assert list(cfg.sources.odoo) == ["default"]
+    legacy = cfg.sources.odoo["default"]
+    assert (legacy.enabled, legacy.url, legacy.scope) == (True, "https://odoo.example.com", "proj")
+    assert legacy.password_file == tmp_path / ".config" / "kb" / "odoo-auth"
+    # the same source written in the named form loads the same
+    file.write_text(
+        '[scopes]\nproj = "/srv/proj"\n'
+        '[sources.odoo.default]\nenabled = true\nurl = "https://odoo.example.com"\n'
+        'scope = "proj"\n'
+    )
+    assert load(path=file, home=tmp_path) == cfg
 
 
 def test_odoo_scope_must_be_global_or_a_configured_scope(tmp_path: Path) -> None:
     file = tmp_path / "config.toml"
-    odoo = "[sources.odoo]\nenabled = true\n"
-    file.write_text('[scopes]\nproj = "/srv/proj"\n' + odoo + 'scope = "proj"\n')
-    assert load(path=file, home=tmp_path).sources.odoo.scope == "proj"
-    file.write_text(odoo + 'scope = "global"\n')
-    assert load(path=file, home=tmp_path).sources.odoo.scope == "global"
-    file.write_text(odoo + 'scope = "personal"\n')
-    with pytest.raises(ConfigError, match="none configured"):
+    for odoo in ("[sources.odoo]\nenabled = true\n", "[sources.odoo.work]\nenabled = true\n"):
+        file.write_text('[scopes]\nproj = "/srv/proj"\n' + odoo + 'scope = "proj"\n')
+        assert next(iter(load(path=file, home=tmp_path).sources.odoo.values())).scope == "proj"
+        file.write_text(odoo + 'scope = "global"\n')
+        assert next(iter(load(path=file, home=tmp_path).sources.odoo.values())).scope == "global"
+        file.write_text(odoo + 'scope = "personal"\n')
+        with pytest.raises(ConfigError, match="none configured"):
+            load(path=file, home=tmp_path)
+        file.write_text(odoo)
+        with pytest.raises(ConfigError, match=r"scope is not set"):
+            load(path=file, home=tmp_path)
+    file.write_text('[sources.odoo]\nenabled = true\nscope = "personal"\n')
+    with pytest.raises(ConfigError, match=r"^sources\.odoo\.scope: 'personal' is not global"):
+        load(path=file, home=tmp_path)
+    file.write_text('[sources.odoo.work]\nenabled = true\nscope = "personal"\n')
+    with pytest.raises(ConfigError, match=r"^sources\.odoo\.work\.scope: 'personal' is not"):
         load(path=file, home=tmp_path)
     # a stale scope in a disabled section must not break every other command
     file.write_text('[sources.odoo]\nenabled = false\nscope = "gone-project"\n')
-    assert load(path=file, home=tmp_path).sources.odoo.scope == "gone-project"
+    assert load(path=file, home=tmp_path).sources.odoo["default"].scope == "gone-project"
+    file.write_text('[sources.odoo.old]\nscope = "gone-project"\n')
+    assert load(path=file, home=tmp_path).sources.odoo["old"].scope == "gone-project"
+
+
+def test_two_enabled_odoo_sources_cannot_share_a_scope(tmp_path: Path) -> None:
+    file = tmp_path / "config.toml"
+    scopes = '[scopes]\nproj = "/srv/proj"\nshop = "/srv/shop"\n'
+    two = (
+        '[sources.odoo.a]\nenabled = true\nscope = "proj"\n'
+        '[sources.odoo.b]\nenabled = true\nscope = "{b}"\n'
+    )
+    file.write_text(scopes + two.format(b="proj"))
+    with pytest.raises(
+        ConfigError,
+        match=r"^sources\.odoo\.b\.scope: 'proj' is already the scope of sources\.odoo\.a; ",
+    ):
+        load(path=file, home=tmp_path)
+    file.write_text(scopes + two.format(b="shop"))
+    cfg = load(path=file, home=tmp_path)
+    assert {name: s.scope for name, s in cfg.sources.enabled_odoo().items()} == {
+        "a": "proj",
+        "b": "shop",
+    }
+    # a disabled source may keep a scope an enabled one has
+    file.write_text(scopes + two.format(b="proj").replace("enabled = true", "enabled = false", 1))
+    assert list(load(path=file, home=tmp_path).sources.enabled_odoo()) == ["b"]
 
 
 def test_kb_config_env_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -108,6 +176,14 @@ def test_kb_config_env_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         ("[nowhere]\nx = 1\n", "unknown key: nowhere"),
         ("[escalation.hardd]\nwhisper = 1\n", "unknown key: escalation.hardd"),
         ('[sources.odoo]\npassword = "x"\n', "unknown key: sources.odoo.password"),
+        ('[sources.odoo.work]\npassword = "x"\n', "unknown key: sources.odoo.work.password"),
+        ('[sources.odoo.work]\ntimeout = "10"\n', "sources.odoo.work.timeout: expected int"),
+        ("[sources]\nodoo = 3\n", "sources.odoo: expected table, got int"),
+        ("[sources.jira]\nenabled = true\n", "unknown key: sources.jira"),
+        (
+            "[sources.odoo]\nenabled = true\n[sources.odoo.work]\nenabled = true\n",
+            "sources.odoo: the key 'enabled' sits beside the named source 'work'",
+        ),
         ('[index]\nbudget_lines = "200"\n', "index.budget_lines: expected int, got str"),
         ('[neo4j]\nbolt_port = "7687"\n', "neo4j.bolt_port: expected int, got str"),
         ("[neo4j]\nbolt_port = true\n", "neo4j.bolt_port: expected int, got bool"),
@@ -134,7 +210,25 @@ def test_dump_toml_round_trips(tmp_path: Path) -> None:
     assert data["neo4j"]["data_dir"] == str(tmp_path / ".local" / "share" / "kb")
     assert data["escalation"]["window"]["skips_to_backlog"] == 2
     assert "[scopes]" in text
-    assert "[sources.odoo]" in text
+    assert "[sources.odoo.default]" in text
+    assert data["sources"]["odoo"]["default"]["enabled"] is False
+
+
+def test_dump_toml_round_trips_named_odoo_sources(tmp_path: Path) -> None:
+    file = tmp_path / "config.toml"
+    file.write_text(
+        '[scopes]\nproj = "/srv/proj"\nshop = "/srv/shop"\n'
+        '[sources.odoo.work]\nenabled = true\nscope = "proj"\n'
+        '[sources.odoo.shop-erp]\nenabled = true\nscope = "shop"\nproject_id = 4\n'
+    )
+    cfg = load(path=file, home=tmp_path)
+    text = dump_toml(cfg)
+    assert "[sources.odoo.work]" in text
+    assert '[sources.odoo."shop-erp"]' in text
+    assert "[sources.odoo]" not in text
+    again = tmp_path / "again.toml"
+    again.write_text(text)
+    assert load(path=again, home=tmp_path) == cfg
 
 
 def test_config_init_and_show(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

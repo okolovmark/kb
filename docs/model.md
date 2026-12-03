@@ -19,7 +19,7 @@ levels has none and counts as normal), `tags`, `source` (`manual` | `odoo`), `ex
 `journal_ref`, `archived_at`, `done_at`, and on synced tasks `stage`, `synced_at`, `origin`
 (`odoo-sync` on records the sync created) and, where the Odoo has them, `brief` (the task as
 Markdown), `estimate` (hours), `open_questions` and `odoo_tags` (the tags the sync gave the
-record, the only ones it takes away again): [configuration.md](configuration.md#odoo-source).
+record, the only ones it takes away again): [configuration.md](configuration.md#odoo-sources).
 
 `kb add TITLE` creates one, a task unless `--kind` says otherwise, with the scope from `--scope`,
 else the cwd inside a `[scopes]` path, else an error. Its other flags: `--body TEXT|-`,

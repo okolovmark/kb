@@ -16,6 +16,8 @@ from kb.cli import main
 from kb.config import load
 
 UID = 7
+# the source the single-source tests configure, bound to the kb_env scope `proj`
+SOURCE = "work"
 READ_ALL = [
     *sync_odoo.TASK_FIELDS,
     "key",
@@ -151,6 +153,50 @@ def odoo() -> Iterator[FakeOdoo]:
     yield from fake_server(FakeOdoo(tasks=[dict(t) for t in TASKS]))
 
 
+@pytest.fixture(autouse=True)
+def _in_the_project(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The session hook runs ``kb sync odoo`` from the project checkout: so do these tests, in
+    the scope `proj` their source is bound to (kb_env starts them outside every scope)."""
+    if "kb_env" in request.fixturenames:
+        monkeypatch.chdir(request.getfixturevalue("kb_env").proj)
+
+
+def write_auth(auth: Path, password: str | None) -> Path:
+    if password is not None:
+        auth.write_text(password + "\n")
+        auth.chmod(0o600)
+    return auth
+
+
+def source_table(
+    name: str | None,
+    url: str,
+    auth: Path,
+    *,
+    scope: str = "proj",
+    enabled: bool = True,
+    assignee: str = "",
+) -> str:
+    """``[sources.odoo.<name>]``; ``[sources.odoo]``, the flat form of old, for name None."""
+    return (
+        ("[sources.odoo]\n" if name is None else f"[sources.odoo.{name}]\n")
+        + f"enabled = {'true' if enabled else 'false'}\n"
+        + f'url = "{url}"\ndatabase = "prod"\nusername = "mark"\nassignee_login = "{assignee}"\n'
+        + f'password_file = "{auth}"\nproject_id = 5\nscope = "{scope}"\ntimeout = 3\n'
+    )
+
+
+def write_sources(kb_env, *tables: str, scopes: dict[str, Path] | None = None) -> None:
+    """The kb_env config with these source tables, and these scopes beside `proj`."""
+    base = kb_env.config_file.read_text().split("[sources.odoo")[0]
+    extra = "".join(
+        f'{name} = "{path}"\n'
+        for name, path in (scopes or {}).items()
+        if f"\n{name} = " not in base
+    )
+    kb_env.config_file.write_text(base + extra + "".join(tables))
+
+
 def configure(
     kb_env,
     url: str,
@@ -159,33 +205,28 @@ def configure(
     password: str | None = "secret",
     assignee: str = "",
 ) -> Path:
-    auth = kb_env.home / "odoo-auth"
-    if password is not None:
-        auth.write_text(password + "\n")
-        auth.chmod(0o600)
-    base = kb_env.config_file.read_text().split("[sources.odoo]")[0]
-    kb_env.config_file.write_text(
-        base
-        + "[sources.odoo]\n"
-        + f"enabled = {'true' if enabled else 'false'}\n"
-        + f'url = "{url}"\ndatabase = "prod"\nusername = "mark"\nassignee_login = "{assignee}"\n'
-        + f'password_file = "{auth}"\nproject_id = 5\nscope = "proj"\ntimeout = 3\n'
-    )
+    """One source, `work`, bound to `proj`."""
+    auth = write_auth(kb_env.home / "odoo-auth", password)
+    write_sources(kb_env, source_table(SOURCE, url, auth, enabled=enabled, assignee=assignee))
     return auth
 
 
-def meta(kb_env) -> dict[str, Any] | None:
+def meta(kb_env, source: str = SOURCE) -> dict[str, Any] | None:
+    """The status record of one source; ``source=None``: the one of old, ``odoo_sync``."""
+    name = "odoo_sync" if source is None else f"odoo_sync:{source}"
     rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (m:Meta {name: 'odoo_sync'}) RETURN m", database_="neo4j"
+        "MATCH (m:Meta {name: $name}) RETURN m", name=name, database_="neo4j"
     )
     return dict(rows[0]["m"]) if rows else None
 
 
-def odoo_tasks(kb_env) -> dict[str, dict[str, Any]]:
+def odoo_tasks(kb_env, scope: str | None = None) -> dict[str, dict[str, Any]]:
+    """The odoo tasks by external_id: of one scope, or of every scope."""
     rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (t:Record:Task {source: 'odoo'}) "
+        "MATCH (t:Record:Task {source: 'odoo'}) WHERE $scope IS NULL OR t.scope = $scope "
         "OPTIONAL MATCH (e:Event)-[:ON]->(t) WITH t, e ORDER BY e.at "
         "RETURN t, collect(e.kind) AS kinds, collect(e.note) AS notes",
+        scope=scope,
         database_="neo4j",
     )
     return {
@@ -314,7 +355,7 @@ def test_disabled_makes_no_network_call_and_prints_nothing(kb_env, odoo: FakeOdo
 
 
 def test_rpc_fault_is_a_sync_error(odoo: FakeOdoo, tmp_path: Path) -> None:
-    defaults = load(path=tmp_path / "none.toml", home=tmp_path).sources.odoo
+    defaults = load(path=tmp_path / "none.toml", home=tmp_path).sources.odoo["default"]
     cfg = dataclasses.replace(defaults, url=odoo.url, database="prod", username="mark")
     with pytest.raises(sync_odoo.SyncError, match="login as mark on prod failed"):
         sync_odoo.fetch_tasks(cfg, "nope")
@@ -1041,3 +1082,250 @@ def test_a_dry_run_names_new_records_by_key_never_by_id(kb_env, odoo: FakeOdoo) 
         ("KIO-1802", thread["id"])
     ]
     assert sorted(odoo_tasks(kb_env)) == ["KIO-1801"]
+
+
+# --- several sources --------------------------------------------------------------------
+
+
+@pytest.fixture
+def warehouse() -> Iterator[FakeOdoo]:
+    """A second Odoo, without project_key: its tasks are filed under the same numeric ids as
+    the first one's (101, 102, 103), one of them (103) under the very external_id."""
+    yield from fake_server(FakeOdoo(tasks=[dict(t) for t in TASKS], missing={"key"}))
+
+
+def two_sources(kb_env, work: str, wh: str, *, wh_enabled: bool = True) -> Path:
+    """`work` bound to `proj`, `wh` (its own password file) to `other`; returns other's path."""
+    other = kb_env.home / "other"
+    other.mkdir(exist_ok=True)
+    write_sources(
+        kb_env,
+        source_table("work", work, write_auth(kb_env.home / "odoo-auth", "secret")),
+        source_table(
+            "wh",
+            wh,
+            write_auth(kb_env.home / "odoo-auth-wh", "secret"),
+            scope="other",
+            enabled=wh_enabled,
+        ),
+        scopes={"other": other},
+    )
+    return other
+
+
+def test_a_source_never_matches_closes_or_reports_another_ones_records(
+    kb_env, odoo: FakeOdoo, warehouse: FakeOdoo, monkeypatch
+) -> None:
+    other = two_sources(kb_env, odoo.url, warehouse.url)
+    runner = CliRunner()
+    monkeypatch.chdir(other)
+    first = runner.invoke(main, ["sync", "odoo"])
+    assert first.exit_code == 0, first.output
+    assert first.output.strip() == "odoo (wh): 3 open tasks, 3 new, 0 updated, 0 closed"
+    wh_before = odoo_tasks(kb_env, "other")
+    assert sorted(wh_before) == ["101", "102", "103"]
+    # a ticket promoted in the other scope: wh's to report, never work's
+    mine = kb_json(runner, "add", "Count the pallets", "--scope", "other", "--tag", "tooling")["id"]
+    assert runner.invoke(main, ["promote", str(mine), "WH-77"]).exit_code == 0
+
+    monkeypatch.chdir(kb_env.proj)
+    # 101 and 103 are external_ids in `other` too: a sync of every scope would take them over
+    second = runner.invoke(main, ["sync", "odoo"])
+    assert second.exit_code == 0, second.output
+    assert second.output.splitlines() == ["odoo (work): 3 open tasks, 3 new, 0 updated, 0 closed"]
+    work = odoo_tasks(kb_env, "proj")
+    assert sorted(work) == ["103", "KIO-1700", "KIO-1701"]
+    assert work["KIO-1700"]["body"] == f"{odoo.url}/web#id=101&model=project.task&view_type=form"
+    assert work["103"]["body"].startswith(odoo.url)
+    unchanged = {k: v for k, v in odoo_tasks(kb_env, "other").items() if k != "WH-77"}
+    assert unchanged == wh_before
+
+    # every task leaves work's Odoo: its three records close, wh's stay open
+    odoo.tasks = []
+    gone = runner.invoke(main, ["sync", "odoo"])
+    assert gone.output.splitlines() == ["odoo (work): 0 open tasks, 0 new, 0 updated, 3 closed"]
+    assert all(t.get("done_at") is not None for t in odoo_tasks(kb_env, "proj").values())
+    after = odoo_tasks(kb_env, "other")
+    assert all("done_at" not in t for t in after.values())
+    assert {k: v for k, v in after.items() if k != "WH-77"} == wh_before
+
+    monkeypatch.chdir(other)
+    again = runner.invoke(main, ["sync", "odoo"])
+    assert again.output.splitlines() == [
+        "odoo (wh): 3 open tasks, 0 new, 0 updated, 0 closed",
+        f"1 untracked odoo records (not in the result set): {mine}",
+    ]
+    assert meta(kb_env, "wh")["untracked"] == 1
+    assert meta(kb_env, "work")["untracked"] == 0
+
+
+def test_colliding_odoo_ids_of_two_servers_stay_apart(
+    kb_env, odoo: FakeOdoo, warehouse: FakeOdoo
+) -> None:
+    """Both servers have a task 101 (and a keyless 103): each source keeps its own records."""
+    odoo.missing = {"key"}
+    two_sources(kb_env, odoo.url, warehouse.url)
+    runner = CliRunner()
+    result = runner.invoke(main, ["sync", "odoo", "--all"])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "odoo (work): 3 open tasks, 3 new, 0 updated, 0 closed",
+        "odoo (wh): 3 open tasks, 3 new, 0 updated, 0 closed",
+    ]
+    work, wh = odoo_tasks(kb_env, "proj"), odoo_tasks(kb_env, "other")
+    assert sorted(work) == sorted(wh) == ["101", "102", "103"]
+    assert {t["id"] for t in work.values()}.isdisjoint(t["id"] for t in wh.values())
+    assert work["101"]["body"].startswith(odoo.url)
+    assert wh["101"]["body"].startswith(warehouse.url)
+    # the second server renames its 101: only its own record follows
+    warehouse.tasks[0]["name"] = "Renamed in the warehouse"
+    again = runner.invoke(main, ["sync", "odoo", "--all"])
+    assert again.output.splitlines() == [
+        "odoo (work): 3 open tasks, 0 new, 0 updated, 0 closed",
+        "odoo (wh): 3 open tasks, 0 new, 1 updated, 0 closed",
+    ]
+    assert odoo_tasks(kb_env, "other")["101"]["title"] == "101 Renamed in the warehouse"
+    assert odoo_tasks(kb_env, "proj")["101"]["title"] == "101 First task"
+
+
+def test_each_source_has_its_own_status_and_today_shows_its_scopes(
+    kb_env, warehouse: FakeOdoo, monkeypatch
+) -> None:
+    two_sources(kb_env, "http://127.0.0.1:1", warehouse.url)  # work's server is down
+    runner = CliRunner()
+    result = runner.invoke(main, ["sync", "odoo", "--all"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "odoo (wh): 3 open tasks, 3 new, 0 updated, 0 closed\n"
+    assert result.stderr.startswith("kb sync odoo (work): http://127.0.0.1:1:")
+    assert meta(kb_env, "work")["ok"] is False
+    assert (meta(kb_env, "wh")["ok"], meta(kb_env, "wh")["count"]) == (True, 3)
+    assert meta(kb_env, None) is None
+
+    proj = runner.invoke(main, ["today", "--scope", "proj"]).output.splitlines()
+    assert proj[1].startswith("Odoo (work): sync failed, data as of ")
+    assert "127.0.0.1:1" in proj[1]
+    assert runner.invoke(main, ["today"]).output.splitlines()[1] == proj[1]  # the cwd is proj
+    other = runner.invoke(main, ["today", "--scope", "other"]).output
+    assert "Odoo" not in other
+    as_json = kb_json(runner, "today", "--scope", "other")
+    assert (as_json["odoo"]["source"], as_json["odoo"]["ok"]) == ("wh", True)
+    assert [s["source"] for s in as_json["odoo_sources"]] == ["wh"]
+    assert kb_json(runner, "today", "--scope", "proj")["odoo"]["ok"] is False
+    assert kb_json(runner, "today", "--scope", "global")["odoo"] is None
+
+    # outside every scope the view is all of them: every source speaks
+    monkeypatch.chdir(kb_env.home)
+    everything = runner.invoke(main, ["today"]).output.splitlines()
+    assert everything[0] == "kb today 2026-09-14 (all)"
+    assert [line.split(":")[0] for line in everything if line.startswith("Odoo")] == ["Odoo (work)"]
+    whole = kb_json(runner, "today")
+    assert whole["odoo"] is None  # two sources: no one status
+    assert {s["source"]: s["ok"] for s in whole["odoo_sources"]} == {"work": False, "wh": True}
+
+
+def test_a_plain_sync_takes_the_source_of_the_cwd_scope(
+    kb_env, odoo: FakeOdoo, warehouse: FakeOdoo, monkeypatch
+) -> None:
+    other = two_sources(kb_env, odoo.url, warehouse.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0  # from proj
+    assert odoo.calls and warehouse.calls == []
+    calls = len(odoo.calls)
+    (other / "sub").mkdir()
+    monkeypatch.chdir(other / "sub")
+    data = kb_json(runner, "sync", "odoo")
+    assert (data["source"], data["scope"], data["count"]) == ("wh", "other", 3)
+    assert len(odoo.calls) == calls and warehouse.calls
+    # --scope picks a source from anywhere
+    monkeypatch.chdir(kb_env.home)
+    named = runner.invoke(main, ["sync", "odoo", "--scope", "proj"])
+    assert named.output.strip() == "odoo (work): 3 open tasks, 0 new, 0 updated, 0 closed"
+    assert len(odoo.calls) > calls
+
+
+def test_no_source_bound_to_the_scope_is_a_silent_no_op(
+    kb_env, odoo: FakeOdoo, warehouse: FakeOdoo, monkeypatch
+) -> None:
+    """The session hook runs a plain sync in every project: one without a source says nothing."""
+    other = two_sources(kb_env, odoo.url, warehouse.url, wh_enabled=False)
+    runner = CliRunner()
+    for cwd in (kb_env.home, other):  # outside every scope; a scope whose source is disabled
+        monkeypatch.chdir(cwd)
+        for args in (["sync", "odoo"], ["--json", "sync", "odoo"], ["sync", "odoo", "--dry-run"]):
+            result = runner.invoke(main, args)
+            assert (result.exit_code, result.stdout, result.stderr) == (0, "", ""), args
+    assert odoo.calls == [] and warehouse.calls == []
+    assert meta(kb_env, "work") is None and meta(kb_env, "wh") is None
+    # asked for by name, the missing source is worth a line
+    named = runner.invoke(main, ["sync", "odoo", "--scope", "other"])
+    assert (named.exit_code, named.stdout) == (0, "")
+    assert named.stderr == "kb sync odoo: no enabled source has the scope 'other'\n"
+    both = runner.invoke(main, ["sync", "odoo", "--all", "--scope", "proj"])
+    assert both.exit_code == 2
+    assert "--all and --scope are exclusive" in both.output
+    assert runner.invoke(main, ["sync", "odoo", "--scope", "nowhere"]).exit_code == 2
+
+
+def test_all_syncs_every_enabled_source_and_one_failure_stops_none(
+    kb_env, odoo: FakeOdoo, warehouse: FakeOdoo, monkeypatch
+) -> None:
+    two_sources(kb_env, odoo.url, warehouse.url)
+    (kb_env.home / "odoo-auth").chmod(0o644)  # work fails before any network call
+    monkeypatch.chdir(kb_env.home)
+    runner = CliRunner()
+    planned = runner.invoke(main, ["sync", "odoo", "--all", "--dry-run"])
+    assert planned.exit_code == 0, planned.output
+    assert planned.stdout.splitlines() == [
+        "dry run: nothing written",
+        "odoo (wh): 3 open tasks, 3 new, 0 updated, 0 closed",
+        "new 101 First task",
+        "new 102 Second task",
+        "new 103 Keyless task",
+    ]
+    assert planned.stderr.startswith("kb sync odoo (work): password file ")
+    assert meta(kb_env, "work") is None  # a dry run records nothing, not even a failure
+    data = kb_json(runner, "sync", "odoo", "--all")
+    work, wh = data["sources"]
+    assert work["source"] == "work" and work["scope"] == "proj"
+    assert "must be mode 0600 or 0400" in work["error"]
+    assert (wh["source"], wh["scope"], len(wh["created"])) == ("wh", "other", 3)
+    assert meta(kb_env, "work")["ok"] is False and meta(kb_env, "wh")["ok"] is True
+    assert odoo.calls == []
+    (kb_env.home / "odoo-auth").chmod(0o600)
+    fixed = runner.invoke(main, ["sync", "odoo", "--all"])
+    assert fixed.output.splitlines() == [
+        "odoo (work): 3 open tasks, 3 new, 0 updated, 0 closed",
+        "odoo (wh): 3 open tasks, 0 new, 0 updated, 0 closed",
+    ]
+
+
+def test_a_flat_odoo_table_syncs_as_before_and_takes_its_status_over(
+    kb_env, odoo: FakeOdoo
+) -> None:
+    """A config of old: one [sources.odoo], and the one status record (:Meta {odoo_sync})."""
+    auth = write_auth(kb_env.home / "odoo-auth", "secret")
+    write_sources(kb_env, source_table(None, "http://127.0.0.1:1", auth))
+    kb_env.driver.execute_query(
+        "CREATE (:Meta {name: 'odoo_sync', at: datetime('2026-09-13T01:00:00Z'), ok: false, "
+        "error: 'old failure', count: 7, untracked: 0})",
+        database_="neo4j",
+    )
+    runner = CliRunner()
+    today = runner.invoke(main, ["today"]).output.splitlines()  # from proj
+    assert today[1] == "Odoo: sync failed, data as of 2026-09-13 01:00Z: old failure"
+    assert kb_json(runner, "today")["odoo"]["source"] == "default"
+    down = runner.invoke(main, ["sync", "odoo"])
+    assert down.exit_code == 0
+    assert down.stderr.startswith("kb sync odoo: http://127.0.0.1:1:")
+    assert meta(kb_env, None) is None  # renamed, not copied
+    state = meta(kb_env, "default")
+    assert (state["ok"], state["count"], state["untracked"]) == (False, 7, 0)  # counts kept
+    assert "127.0.0.1:1" in state["error"]
+
+    write_sources(kb_env, source_table(None, odoo.url, auth))
+    result = runner.invoke(main, ["sync", "odoo"])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "odoo: 3 open tasks, 3 new, 0 updated, 0 closed"
+    assert (meta(kb_env, "default")["ok"], meta(kb_env, "default")["count"]) == (True, 3)
+    assert sorted(odoo_tasks(kb_env, "proj")) == ["103", "KIO-1700", "KIO-1701"]
+    assert "Odoo" not in runner.invoke(main, ["today"]).output
