@@ -169,7 +169,9 @@ syncs only through these two. With more than one source enabled, each line names
 A sync logs in over JSON-RPC (`common.login`; with `assignee_login` set a `res.users`
 `search_read` on that login gives the uid, else the RPC user's own; then `object.execute_kw` on
 `project.task`: `fields_get` on the optional fields, `search_read` with
-`[["user_ids","in",[uid]],["is_closed","=",false]]` plus `project_id` when set, and where the task
+`[["user_ids","in",[uid]],["is_closed","=",false],"|",["stage_id","=",false],["stage_id.fold","=",false]]`
+plus `project_id` when set (from Odoo 17 `is_closed` is the task's state alone and a move into a
+folded stage keeps the state, so a task in a folded stage counts as closed too), and where the task
 has `question_ids`, a `search_read` of `project.task.question` rows in state `open` for those
 tasks).
 

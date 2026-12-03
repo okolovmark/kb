@@ -281,7 +281,8 @@ def open_questions(cfg: OdooSource, uid: int, password: str, task_ids: list[int]
 
 def fetch_tasks(cfg: OdooSource, password: str) -> list[dict[str, Any]]:
     """Login, resolve the assignee (``assignee_login`` or the RPC user), then ``project.task``
-    search_read of that user's open tasks (project filter if configured)."""
+    search_read of that user's open tasks, neither closed nor in a folded stage (project filter
+    if configured)."""
     for key in ("url", "database", "username"):
         if not getattr(cfg, key):
             raise SyncError(f"sources.odoo.{key} is not set")
@@ -309,7 +310,16 @@ def fetch_tasks(cfg: OdooSource, password: str) -> list[dict[str, Any]]:
         if not isinstance(found, list) or not found:
             raise SyncError(f"assignee {cfg.assignee_login!r} not found in res.users")
         assignee = found[0]["id"]
-    domain: list[Any] = [["user_ids", "in", [assignee]], ["is_closed", "=", False]]
+    # From Odoo 17 is_closed is the task's state (done or canceled) alone, and moving a task
+    # into a folded stage (Delivered, Canceled) leaves its state as it was: such a task is
+    # closed too. Up to 16 is_closed is the fold, so the second test changes nothing there.
+    domain: list[Any] = [
+        ["user_ids", "in", [assignee]],
+        ["is_closed", "=", False],
+        "|",
+        ["stage_id", "=", False],
+        ["stage_id.fold", "=", False],
+    ]
     if cfg.project_id:
         domain.append(["project_id", "=", cfg.project_id])
     present = present_fields(cfg, uid, password)

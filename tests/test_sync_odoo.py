@@ -242,8 +242,16 @@ def assert_first_run(odoo: FakeOdoo, first) -> None:
     assert login["args"] == ["prod", "mark", "secret"]
     assert fields["args"][3:6] == ["project.task", "fields_get", [sync_odoo.OPTIONAL_FIELDS]]
     assert search["args"][3:5] == ["project.task", "search_read"]
+    # a task in a folded stage is closed whatever its state (Odoo 17+ keeps the state on a move)
     assert search["args"][5] == [
-        [["user_ids", "in", [UID]], ["is_closed", "=", False], ["project_id", "=", 5]]
+        [
+            ["user_ids", "in", [UID]],
+            ["is_closed", "=", False],
+            "|",
+            ["stage_id", "=", False],
+            ["stage_id.fold", "=", False],
+            ["project_id", "=", 5],
+        ]
     ]
     # every optional field the Odoo has, but question_ids: the open rows are counted apart
     assert search["args"][6] == {"fields": READ_ALL}
