@@ -1,7 +1,8 @@
 # 0005 Records, events and links in the graph
 
 Date: 2026-09-13
-Status: accepted
+Status: accepted; amended by [0010](0010-one-odoo-source-per-scope.md) (each Odoo source matches,
+closes and reports only the records of its scope)
 
 ## Context
 
