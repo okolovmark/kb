@@ -2,7 +2,9 @@
 
 Date: 2026-10-22
 Status: accepted; amended by [0008](0008-type-tags-pull-knowledge-by-topic.md) (type tags pull
-knowledge records too)
+knowledge records too) and [0009](0009-the-odoo-sync-brings-the-task-agent-layer.md) (a task
+synced from Odoo takes the areas its modules name and a matching type, instead of arriving
+untagged)
 
 ## Context
 

@@ -1,7 +1,9 @@
 # 0006 Search stays lexical, with the summary indexed
 
 Date: 2026-10-22
-Status: accepted
+Status: accepted; amended by [0009](0009-the-odoo-sync-brings-the-task-agent-layer.md)
+(`record_text` also indexes a task's brief, and the duplicate check's candidate query names title,
+summary and body)
 
 ## Context
 
