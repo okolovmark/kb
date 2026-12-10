@@ -28,6 +28,7 @@ from kb import (
     calendar,
     consolidate,
     db,
+    glossary,
     migrate,
     migrate_journal,
     migrate_nodes,
@@ -335,7 +336,7 @@ class ScopeTakenError(click.ClickException):
 @main.group(
     "scope",
     help="Project scopes in [scopes]: register, list, find a path's, give one a decision-record "
-    "key prefix.",
+    "key prefix or a glossary.",
 )
 def scope_group() -> None:
     """Group for the scope subcommands."""
@@ -404,20 +405,7 @@ def scope_adr(app: App, name: str, prefix: str, git: bool, force: bool) -> None:
     except scopes.ScopeNameError as exc:
         raise click.UsageError(str(exc)) from exc
     if outcome.action != "exists":
-        file.parent.mkdir(parents=True, exist_ok=True)
-        trial = file.with_name(f"{file.name}.new")
-        trial.write_text(text)
-        try:
-            load(path=trial, home=app.home)
-        except ConfigError as exc:
-            trial.unlink()
-            reason = str(exc).replace(str(trial), str(file))
-            raise ScopeTakenError(
-                f"{file} would not load with it, nothing written: {reason}"
-            ) from exc
-        trial.replace(file)
-        # the loaded config predates the write; nothing else in this run reads it again
-        app._cfg = None
+        _write_loading(app, file, text)
     how = "from git" if git else "in kb"
     words = {
         "added": f"keys its decision records {how} as {outcome.prefix}-ADR-<n> ({file})",
@@ -434,6 +422,69 @@ def scope_adr(app: App, name: str, prefix: str, git: bool, force: bool) -> None:
         },
         f"scope {outcome.name} {words[outcome.action]}",
     )
+
+
+@scope_group.command(
+    "glossary",
+    help="Read scope NAME's domain glossary from its repository, one term record per term: the "
+    "git source [sources.git.NAME] with that glossary file; safe to re-run.",
+)
+@click.argument("name")
+@click.option(
+    "--file",
+    "glossary_file",
+    default="CONTEXT.md",
+    show_default=True,
+    help="The glossary's path in the repository.",
+)
+@pass_app
+def scope_glossary(app: App, name: str, glossary_file: str) -> None:
+    """Write one [sources.git.NAME] table (enabled, scope NAME, the glossary); a prefix and a
+    path already in it stay, and the rest of the file too.
+
+    Exit 0 when written or already there; 6 when the file would not load with it (another
+    enabled git source bound to NAME); 2 for a NAME that is no scope or a path that is no file
+    of the repository. Nothing is written unless the new file loads.
+    """
+    file = config_path(app.home)
+    before = file.read_text() if file.exists() else None
+    try:
+        text, outcome = scopes.set_glossary(before, name, glossary_file)
+    except scopes.ScopeNameError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if outcome.action != "exists":
+        _write_loading(app, file, text)
+    words = {
+        "added": f"reads its glossary from git: {outcome.glossary} ({file})",
+        "updated": f"now reads its glossary from git: {outcome.glossary}",
+        "exists": f"already reads its glossary from git: {outcome.glossary}",
+    }
+    app.emit(
+        {
+            "action": outcome.action,
+            "name": outcome.name,
+            "glossary": outcome.glossary,
+            "file": str(file),
+        },
+        f"scope {outcome.name} {words[outcome.action]}",
+    )
+
+
+def _write_loading(app: App, file: Path, text: str) -> None:
+    """Write *text* to the config *file* only when it loads; ScopeTakenError (exit 6) naming
+    why it does not, the file left as it was."""
+    file.parent.mkdir(parents=True, exist_ok=True)
+    trial = file.with_name(f"{file.name}.new")
+    trial.write_text(text)
+    try:
+        load(path=trial, home=app.home)
+    except ConfigError as exc:
+        trial.unlink()
+        reason = str(exc).replace(str(trial), str(file))
+        raise ScopeTakenError(f"{file} would not load with it, nothing written: {reason}") from exc
+    trial.replace(file)
+    # the loaded config predates the write; nothing else in this run reads it again
+    app._cfg = None
 
 
 @scope_group.command("list", help="Every scope in [scopes]: name, path, whether it exists.")
@@ -850,7 +901,8 @@ def parse_link(spec: str) -> tuple[str, str]:
 # --- add / append / edit ----------------------------------------------------------------
 
 
-ADD_KINDS = tuple(k for k in records.KINDS if k != "session")  # sessions: kb session open
+# sessions: kb session open; glossary terms: kb sync git, from the repository's CONTEXT.md
+ADD_KINDS = tuple(k for k in records.KINDS if k not in ("session", "term"))
 
 
 class SimilarRecordsError(Exception):
@@ -1105,7 +1157,7 @@ def append(app: App, ref: str, text: str, scope_flag: str | None) -> None:
 
     def work(tx: ManagedTransaction) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
-        adr.read_only(rec, "append to")
+        records.read_only(rec, "append to")
         current = app.current_session(tx, scopes, at)
         records.add_event(
             tx,
@@ -1214,8 +1266,9 @@ def edit(
     state: str | None,
     scope_flag: str | None,
 ) -> None:
-    """Write only what changed; an edited event only when something did. A synced decision
-    record takes tags and a summary only: its title, body and state are its source's."""
+    """Write only what changed; an edited event only when something did. A synced copy (a
+    decision record, a glossary term) takes tags and a summary only: its title, body and state
+    are its source's."""
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
     today = calendar.today(app.cfg)
@@ -1225,7 +1278,7 @@ def edit(
         nothing = title is None and summary is None and new_body is None and state is None
         editor = nothing and not add_tags and not drop_tags
         if editor or title is not None or new_body is not None or state is not None:
-            adr.read_only(rec, "change")
+            records.read_only(rec, "change")
         check_state(app, rec, state)
         new_tags = edited_tags(app.cfg, rec, add_tags, drop_tags)
         if editor:
@@ -1582,6 +1635,7 @@ def done(app: App, ref: str, comment: str | None, scope_flag: str | None) -> Non
 
     def work(tx: ManagedTransaction) -> tuple[records.Record, dt.date | None, bool]:
         rec = records.resolve(tx, ref, scopes)
+        records.read_only(rec, "change")
         if rec.kind != "task":
             raise records.RecordError(f"[{rec.id}] is a {rec.kind}; done applies to tasks")
         current = app.current_session(tx, scopes, at)
@@ -1614,6 +1668,7 @@ def skip(app: App, ref: str, scope_flag: str | None) -> None:
 
     def work(tx: ManagedTransaction) -> tuple[records.Record, dt.date | None]:
         rec = records.resolve(tx, ref, scopes)
+        records.read_only(rec, "change")
         current = app.current_session(tx, scopes, at)
         rec, end = records.skip_window(
             tx, rec, today=today, cfg=cfg, at=at, session=app.stamp_of(current)
@@ -1654,6 +1709,7 @@ def snooze(app: App, ref: str, until: str | None, scope_flag: str | None) -> Non
 
     def work(tx: ManagedTransaction) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
+        records.read_only(rec, "change")
         current = app.current_session(tx, scopes, at)
         rec = records.snooze(tx, rec, target, today=today, at=at, session=app.stamp_of(current))
         touch_session(tx, current, at, rec.id)
@@ -1999,7 +2055,7 @@ def archive(app: App, ref: str, reason: str, scope_flag: str | None) -> None:
 
     def work(tx: ManagedTransaction) -> tuple[records.Record, bool]:
         rec = records.resolve(tx, ref, scopes)
-        adr.read_only(rec, "retire or supersede")
+        records.read_only(rec, "retire or supersede")
         if rec.archived_at is not None:
             return rec, False
         current = app.current_session(tx, scopes, at)
@@ -2027,7 +2083,7 @@ def supersede(app: App, old: str, new: str, scope_flag: str | None) -> None:
 
     def work(tx: ManagedTransaction) -> tuple[records.Record, records.Record]:
         old_rec, new_rec = records.resolve(tx, old, scopes), records.resolve(tx, new, scopes)
-        adr.read_only(old_rec, "supersede")
+        records.read_only(old_rec, "supersede")
         current = app.current_session(tx, scopes, at)
         sid = app.stamp_of(current)
         records.link(tx, new_rec, "SUPERSEDES", old_rec, at)
@@ -2067,7 +2123,7 @@ def merge(app: App, dup: str, keep: str, scope_flag: str | None) -> None:
         dup_rec, keep_rec = records.resolve(tx, dup, scopes), records.resolve(tx, keep, scopes)
         if dup_rec.id == keep_rec.id:
             raise records.RecordError("DUP and KEEP are the same record")
-        adr.read_only(dup_rec, "retire or supersede")
+        records.read_only(dup_rec, "retire or supersede")
         current = app.current_session(tx, scopes, at)
         sid = app.stamp_of(current)
         moved = records.move_edges_and_events(tx, dup_rec, keep_rec)
@@ -2184,6 +2240,7 @@ def promote(app: App, ref: str, key: str, scope_flag: str | None) -> None:
 
     def work(tx: ManagedTransaction) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
+        records.read_only(rec, "change")
         if rec.kind != "task":
             raise records.RecordError(
                 f"[{rec.id}] is a {rec.kind}; promote is for tasks, notes/howtos link with kb link"
@@ -2703,17 +2760,19 @@ def _record_sync_failure(
 
 
 class _GitDryRun(Exception):  # noqa: N818 - a rollback carrying its result, not an error
-    """Raised inside a git sync's transaction to roll it back with the result in hand."""
+    """Raised inside a git sync's transaction to roll it back with the results in hand."""
 
-    def __init__(self, result: adr.Result) -> None:
+    def __init__(self, decisions: adr.Result | None, terms: glossary.Result | None) -> None:
         super().__init__("dry run")
-        self.result = result
+        self.decisions = decisions
+        self.terms = terms
 
 
 @sync.command(
     "git",
-    help="Upsert the decision records of a repository's docs/adr, read at origin/<default "
-    "branch> without a fetch, from the source bound to the cwd scope; exit 0 on any failure.",
+    help="Upsert the decision records of a repository's docs/adr and the terms of its glossary "
+    "(CONTEXT.md), read at origin/<default branch> without a fetch, from the source bound to "
+    "the cwd scope; exit 0 on any failure.",
 )
 @click.option(
     "--dry-run",
@@ -2759,24 +2818,35 @@ def sync_git_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) -
 def _sync_git_source(
     app: App, name: str, source: GitSource, at: dt.datetime, *, dry_run: bool, label: bool
 ) -> tuple[list[str] | None, dict[str, Any]]:
-    """One git source's sync: its lines and JSON; a failure gives None for the lines, the error
-    in the JSON and one stderr line."""
+    """One git source's sync, its decision records (with a prefix) and then its glossary (when
+    it names one) in one transaction: its lines and JSON; a failure gives None for the lines,
+    the error in the JSON and one stderr line. A source with a prefix says nothing of a
+    glossary file its repository lacks, until that archives terms."""
     cfg = app.cfg
     head = f"git ({name})" if label else "git"
     tag = {"source": name, "scope": source.scope}
     try:
-        ref, files = sync_git.fetch(cfg, source)
+        fetched = sync_git.fetch(cfg, source)
+        ref = fetched.ref
 
-        def work(tx: ManagedTransaction) -> adr.Result:
-            result = sync_git.upsert(tx, files, cfg, source, ref=ref, at=at, session=app.session)
+        def work(tx: ManagedTransaction) -> tuple[adr.Result | None, glossary.Result | None]:
+            decisions = terms = None
+            if fetched.files is not None:
+                decisions = sync_git.upsert(
+                    tx, fetched.files, cfg, source, ref=ref, at=at, session=app.session
+                )
+            if source.glossary:
+                terms = sync_git.upsert_terms(
+                    tx, fetched.glossary, cfg, source, ref=ref, at=at, session=app.session
+                )
             if dry_run:
-                raise _GitDryRun(result)
-            return result
+                raise _GitDryRun(decisions, terms)
+            return decisions, terms
 
         try:
-            result = app.write(work)
+            decisions, terms = app.write(work)
         except _GitDryRun as planned:
-            result = planned.result
+            decisions, terms = planned.decisions, planned.terms
     except (
         sync_git.SyncError,
         click.ClickException,
@@ -2788,11 +2858,36 @@ def _sync_git_source(
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
         click.echo(f"kb sync {head}: {message}", err=True)
         return None, {**tag, "error": message}
-    order = {"new": 0, "updated": 1, "archived": 2}
-    changes = sorted(result.changes, key=lambda c: order[c.kind])
+    new = {
+        c.id: c.key
+        for result in (decisions, terms)
+        if result is not None
+        for c in result.changes
+        if c.kind == "new"
+    }
+    lines: list[str] = ["dry run: nothing written"] if dry_run else []
+    data: dict[str, Any] = {**tag, "ref": ref}
+    if decisions is not None:
+        shown, part = _git_result(decisions, head, new, dry_run=dry_run)
+        lines += shown
+        data.update(part)
+    if terms is not None:
+        shown, data["terms"] = _git_result(terms, head, new, dry_run=dry_run)
+        if not (terms.missing and not terms.changes and decisions is not None):
+            lines += shown
+    if dry_run:
+        data["dry_run"] = True
+    return lines, data
+
+
+def _git_result(
+    result: adr.Result, head: str, new: dict[int, str], *, dry_run: bool
+) -> tuple[list[str], dict[str, Any]]:
+    """The lines and JSON of one result of a git sync: its count line, and in a dry run a line
+    per change, a new record's id (rolled back) named by its key."""
     if not dry_run:
-        return [result.line(head)], {**tag, "ref": ref, **result.to_json()}
-    new = {c.id: c.key for c in changes if c.kind == "new"}
+        return [result.line(head)], result.to_json()
+    order = {"new": 0, "updated": 1, "archived": 2}
 
     def named(text: str) -> str:
         return sync_odoo.RECORD_REF.sub(
@@ -2801,18 +2896,14 @@ def _sync_git_source(
 
     shown = [
         Change(None if c.id in new else c.id, c.key, c.title, c.kind, list(map(named, c.what)))
-        for c in changes
+        for c in sorted(result.changes, key=lambda c: order[c.kind])
     ]
-    lines = ["dry run: nothing written", result.line(head), *(c.line() for c in shown)]
     data = {
-        **tag,
-        "ref": ref,
         **result.to_json(),
-        "dry_run": True,
         "created": [c.key for c in shown if c.kind == "new"],
         "changes": [c.to_json() for c in shown],
     }
-    return lines, data
+    return [result.line(head), *(c.line() for c in shown)], data
 
 
 # --- index ------------------------------------------------------------------------------
@@ -3034,8 +3125,8 @@ def shared_tags(rec: records.Record, wanted: list[str]) -> list[str]:
 
 @main.command(
     help="What to read before working on a record: its area and type tags, the knowledge "
-    "records (decision records included) sharing an area or a type, and the other open tasks "
-    "in its areas. Exit 4 on a record with no area tag."
+    "records (decision records and glossary terms included) sharing an area or a type, and the "
+    "other open tasks in its areas. Exit 4 on a record with no area tag."
 )
 @click.argument("ref")
 @scope_option

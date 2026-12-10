@@ -1,9 +1,10 @@
 """``[scopes]`` in the config file: register a project path, list them, find a path's scope;
-and a scope's decision-record key prefix, in ``[adr.prefixes]`` or a ``[sources.git.<name>]``.
+a scope's decision-record key prefix, in ``[adr.prefixes]`` or a ``[sources.git.<name>]``; and
+the glossary file a scope's git source reads.
 
-The config file is edited by hand, so ``add`` and ``set_adr`` change it as text: one line
-inserted or one line rewritten (one table added for a git source), every other line and
-comment left as it was.
+The config file is edited by hand, so ``add``, ``set_adr`` and ``set_glossary`` change it as
+text: one line inserted or one line rewritten (one table added for a git source), every other
+line and comment left as it was.
 """
 
 import json
@@ -12,7 +13,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from kb.config import PREFIX_RE, render_default
+from kb.config import PREFIX_RE, glossary_ok, render_default
 
 NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 # scope names kb gives a meaning of its own; a project must not take them
@@ -51,6 +52,15 @@ class AdrOutcome:
     name: str
     prefix: str
     mode: str
+
+
+@dataclass(frozen=True)
+class GlossaryOutcome:
+    """What ``set_glossary`` did, as ``Outcome``; ``glossary`` is the file's path in the repo."""
+
+    action: str
+    name: str
+    glossary: str
 
 
 def display(path: Path, home: Path) -> str:
@@ -217,17 +227,11 @@ def set_adr(
         raise ScopeNameError(
             f"prefix {prefix!r}: upper case letters and digits, a letter first (KIO, NXA, KB)"
         )
-    text = render_default() if text is None else text
-    try:
-        data = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as exc:
-        raise ScopeNameError(f"the config file is not valid TOML: {exc}") from exc
-    if name not in data.get("scopes", {}):
-        raise ScopeNameError(f"scope {name!r} is not in [scopes]: kb scope add {name} PATH first")
+    text, data = _scope_config(text, name)
     kb_prefix = data.get("adr", {}).get("prefixes", {}).get(name)
-    table = data.get("sources", {}).get("git", {}).get(name)
-    table = table if isinstance(table, dict) else {}
-    git_prefix = table.get("prefix") if table.get("enabled") is True else None
+    table = _git_table(data, name)
+    # an empty prefix reads no docs/adr: a glossary-only source keeps no decision records
+    git_prefix = (table.get("prefix") or None) if table.get("enabled") is True else None
     current, other = (git_prefix, kb_prefix) if git else (kb_prefix, git_prefix)
     if other is not None:
         where = "[adr.prefixes]" if git else f"[sources.git.{name}]"
@@ -249,3 +253,45 @@ def set_adr(
         entry = f"{name} = {json.dumps(prefix)}"
         new, _ = _place(text, name, entry, ADR_HEADER_RE, "[adr.prefixes]")
     return new, AdrOutcome("added" if current is None else "updated", name, prefix, mode)
+
+
+def set_glossary(text: str | None, name: str, glossary: str) -> tuple[str, GlossaryOutcome]:
+    """The config text with the git source ``[sources.git.NAME]`` enabled, bound to scope NAME
+    and reading the glossary file *glossary*, and what changed. A ``prefix`` and a ``path``
+    already in the table stay as they are. NAME must already be a scope in ``[scopes]``; a path
+    that is not a file of the repository is a ScopeNameError. Whether the result loads (another
+    enabled source bound to NAME) is for the caller to learn by loading it.
+    """
+    if not glossary_ok(glossary):
+        raise ScopeNameError(
+            f"glossary {glossary!r}: the file's path inside the repository, relative "
+            "(CONTEXT.md, docs/glossary.md)"
+        )
+    text, data = _scope_config(text, name)
+    table = _git_table(data, name)
+    enabled = table.get("enabled") is True
+    current = table.get("glossary", "CONTEXT.md")  # the default a table leaves out
+    if enabled and table.get("scope") == name and current == glossary:
+        return text, GlossaryOutcome("exists", name, glossary)
+    values = {"enabled": "true", "scope": json.dumps(name), "glossary": json.dumps(glossary)}
+    new = _set_table(text, _git_header_re(name), f"[sources.git.{name}]", values)
+    return new, GlossaryOutcome("updated" if enabled else "added", name, glossary)
+
+
+def _scope_config(text: str | None, name: str) -> tuple[str, dict]:
+    """The config text (the default one for a missing file) and its data; NAME must be a scope
+    in ``[scopes]`` already."""
+    text = render_default() if text is None else text
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ScopeNameError(f"the config file is not valid TOML: {exc}") from exc
+    if name not in data.get("scopes", {}):
+        raise ScopeNameError(f"scope {name!r} is not in [scopes]: kb scope add {name} PATH first")
+    return text, data
+
+
+def _git_table(data: dict, name: str) -> dict:
+    """``[sources.git.NAME]`` as written, ``{}`` when the file has none."""
+    table = data.get("sources", {}).get("git", {}).get(name)
+    return table if isinstance(table, dict) else {}

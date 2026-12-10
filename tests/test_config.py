@@ -187,6 +187,31 @@ def test_a_git_source_reads_its_scope_s_checkout_under_a_prefix_of_its_own(
     assert load(path=again, home=tmp_path) == cfg
 
 
+def test_a_git_source_reads_decision_records_a_glossary_or_both(tmp_path: Path) -> None:
+    """An enabled git source reads docs/adr with a prefix, a glossary (CONTEXT.md unless it
+    names another, none with an empty one), or both; a prefix-only config of old reads both."""
+    file = tmp_path / "config.toml"
+    scopes = '[scopes]\nproj = "/srv/proj"\n'
+    head = '[sources.git.kb]\nenabled = true\nscope = "proj"\n'
+    for extra, prefix, glossary in (
+        ("", "", "CONTEXT.md"),  # glossary only: no prefix
+        ('prefix = "KB"\n', "KB", "CONTEXT.md"),  # a config of old: now reads CONTEXT.md too
+        ('prefix = "KB"\nglossary = ""\n', "KB", ""),  # decision records only
+        ('glossary = "docs/glossary.md"\n', "", "docs/glossary.md"),
+    ):
+        file.write_text(scopes + head + extra)
+        source = load(path=file, home=tmp_path).sources.git["kb"]
+        assert (source.prefix, source.glossary) == (prefix, glossary)
+    # two glossary-only sources claim no prefix, but one scope still has one source
+    file.write_text(
+        scopes
+        + 'shop = "/srv/shop"\n'
+        + head
+        + head.replace("kb]", "shop]").replace('"proj"', '"shop"')
+    )
+    assert list(load(path=file, home=tmp_path).sources.enabled_git()) == ["kb", "shop"]
+
+
 @pytest.mark.parametrize(
     ("tables", "message"),
     [
@@ -203,8 +228,16 @@ def test_a_git_source_reads_its_scope_s_checkout_under_a_prefix_of_its_own(
             r"^sources\.git\.kb\.prefix: 'kb' is not a key prefix",
         ),
         (
-            '[sources.git.kb]\nenabled = true\nscope = "proj"\n',
-            r"^sources\.git\.kb\.prefix: '' is not a key prefix",
+            '[sources.git.kb]\nenabled = true\nscope = "proj"\nglossary = ""\n',
+            r"^sources\.git\.kb reads nothing: a prefix reads docs/adr, a glossary its glossary",
+        ),
+        (
+            '[sources.git.kb]\nenabled = true\nscope = "proj"\nglossary = "../CONTEXT.md"\n',
+            r"^sources\.git\.kb\.glossary: '\.\./CONTEXT\.md' is not a file of the repository",
+        ),
+        (
+            '[sources.git.kb]\nenabled = true\nscope = "proj"\nglossary = "/CONTEXT.md"\n',
+            r"^sources\.git\.kb\.glossary: '/CONTEXT\.md' is not a file of the repository",
         ),
         (
             '[sources.git.a]\nenabled = true\nscope = "proj"\nprefix = "A"\n'

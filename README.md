@@ -105,20 +105,27 @@ deleting anything, `skip` closes a missed window, `promote` ties a thread to a t
 the summary an assistant reads at session start, `context` lists what is known about a task's
 areas, `consolidate` proposes merges, condensing and archiving of knowledge records (and writes
 nothing), `tags` shows the vocabulary, `session` manages the session record, `sync odoo` and
-`sync git` pull tickets and decision records in, `backup` and `restore` handle the dumps, and
-`query` takes Cypher.
+`sync git` pull tickets, decision records and a project's glossary in, `backup` and `restore`
+handle the dumps, and `query` takes Cypher.
 
 ## How it is organised
 
 A **record** is a node with an id, a title, a markdown body and a scope. Its kind is one of `task`,
-`note`, `howto`, `feedback`, `reference`, `decision`, `adr` or `session`. Ids are never reused, and
-everything except a task also carries a slug you can type instead of the number; a ticket or a
-decision record also answers to its key (`kb show SHOP-ADR-42`).
+`note`, `howto`, `feedback`, `reference`, `decision`, `adr`, `term` or `session`. Ids are never
+reused, and everything except a task also carries a slug you can type instead of the number; a
+ticket or a decision record also answers to its key (`kb show SHOP-ADR-42`), a glossary term to
+`<scope>:term:<name>`.
 
 A **decision record** (`adr`) is written where its project keeps them, in an Odoo, in the
 repository's `docs/adr` or in kb alone, and kb holds a copy of every one: draft, accepted,
 superseded or retired, the last two archived. `kb context` lists the live ones with the other
 knowledge, and a synced copy is read-only.
+
+A **glossary term** (`term`) is one entry of a project's domain glossary, the `CONTEXT.md` its
+repository keeps beside the code. `kb sync git` reads the file from the default branch, one
+read-only record per term, tagged with the areas the term names and linked to the tasks and
+decision records whose keys it mentions, so `kb context` hands an agent the words of a task's
+areas before the work starts.
 
 A **scope** is `global`, `personal`, or the name of a project directory you configured. What you see
 depends on where you stand: inside a project you see that project plus `global`, and `--scope
@@ -151,7 +158,7 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | `calendar.country` | `PH` | whose public holidays are not working days |
 | `escalation.*` | 14/7/2 calendar days, 5/10/15 working days | when each schedule starts speaking up |
 | `sources.odoo.<name>.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them, and the project's decision records; one source per Odoo, each bound to a scope |
-| `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records, from the default branch; one source per scope; `kb scope adr NAME PREFIX --git` writes one |
+| `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records (with a `prefix`) and its glossary as terms (`glossary`, `CONTEXT.md` by default), from the default branch; one source per scope; `kb scope adr NAME PREFIX --git` and `kb scope glossary NAME` write one |
 | `adr.prefixes` | empty | scope to key prefix: `kb add --kind adr` there issues `<prefix>-ADR-<n>`; `kb scope adr NAME PREFIX` writes one |
 | `neo4j.tx_log_preallocate` | `false` | `true` restores Neo4j's 256 MiB of empty space per transaction log |
 
@@ -179,9 +186,9 @@ resolve. Recipes in [docs/migration.md](docs/migration.md).
 ## More
 
 - [docs/model.md](docs/model.md) — records, tags, duplicates, schedules, urgency, decision records,
-  sessions
+  glossary terms, sessions
 - [docs/configuration.md](docs/configuration.md) — every config key, `.kb/tags.toml`, the Odoo and
-  git sources
+  git sources, the glossary file
 - [docs/install.md](docs/install.md) — what is written where, upgrading, footprint
 - [docs/migration.md](docs/migration.md) — importing a markdown memory
 - [docs/adr/](docs/adr/) — why the hard-to-reverse choices were made

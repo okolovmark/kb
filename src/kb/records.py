@@ -19,12 +19,19 @@ from kb.calendar import local_date
 from kb.config import Config
 from kb.db import COUNTER_NAME, FULLTEXT_INDEX, next_id
 
-KINDS = ("task", "note", "howto", "feedback", "reference", "decision", "adr", "session")
+KINDS = ("task", "note", "howto", "feedback", "reference", "decision", "adr", "term", "session")
 LABELS = {kind: kind.capitalize() for kind in KINDS}
 SCHEDULES = ("hard", "soft", "window", "age", "once")
 DAYS = ("work", "off", "any")
-# where a record's truth lives: kb itself, an Odoo, or a git repository (decision records)
+# where a record's truth lives: kb itself, an Odoo, or a git repository (decision records,
+# glossary terms)
 SOURCES = ("manual", "odoo", "git")
+# where a synced copy is changed, by (kind, source): kb's own commands refuse to write it
+READ_ONLY = {
+    ("adr", "odoo"): "Odoo",
+    ("adr", "git"): "its repository's docs/adr",
+    ("term", "git"): "its repository's glossary (CONTEXT.md)",
+}
 # a decision record's states; the last two are archived (docs/adr/0011)
 ADR_STATES = ("draft", "accepted", "superseded", "retired")
 ADR_ARCHIVED_STATES = frozenset({"superseded", "retired"})
@@ -57,8 +64,9 @@ SESSION_SLUG = re.compile(r"^\d{4}-\d{2}-\d{2}-\d+$")
 SESSION_WINDOW = dt.timedelta(hours=24)
 WINDOW_ALIASES = {"weekend": "FREQ=WEEKLY;BYDAY=SA,SU", "sat,sun": "FREQ=WEEKLY;BYDAY=SA,SU"}
 REL_PATTERN = "|".join(REL_TYPES)
-# what kb context reads; kb consolidate and kb index leave decision records (adr) out
-KNOWLEDGE_KINDS = ("note", "howto", "feedback", "reference", "decision", "adr")
+# what kb context reads; kb consolidate and kb index leave decision records (adr) and
+# glossary terms (term) out
+KNOWLEDGE_KINDS = ("note", "howto", "feedback", "reference", "decision", "adr", "term")
 # Lucene query syntax: escaped, a title is searched as the words it is made of
 LUCENE_SPECIAL = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
 LUCENE_OPERATORS = re.compile(r"\b(AND|OR|NOT|TO)\b")
@@ -216,6 +224,19 @@ def display_title(rec: Record) -> str:
     """The title, with `` (draft)`` after a decision record in draft: a draft shows up in search
     and context, marked."""
     return f"{rec.title} (draft)" if rec.kind == "adr" and rec.state == "draft" else rec.title
+
+
+def read_only(rec: Record, what: str) -> None:
+    """Refuse a write to a synced copy, a decision record or a glossary term: its source is the
+    truth, and the next sync would undo the write without a word."""
+    place = READ_ONLY.get((rec.kind, rec.source))
+    if place is None:
+        return
+    name = rec.external_id if rec.kind == "adr" else rec.title
+    raise RecordError(
+        f"[{rec.id}] {name} is a read-only copy: {what} it in {place}, the next kb sync "
+        f"{rec.source} brings it here"
+    )
 
 
 def check_pin_level(level: str) -> str:

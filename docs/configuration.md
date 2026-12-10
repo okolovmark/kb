@@ -1,8 +1,8 @@
 # Configuration
 
 Every key of `config.toml`, the environment variables that override it, a project's tag
-vocabulary, the optional Odoo and git sources, and the key prefixes of decision records kept in
-kb. Back to the [README](../README.md).
+vocabulary, the optional Odoo and git sources (decision records and a domain glossary), and the
+key prefixes of decision records kept in kb. Back to the [README](../README.md).
 
 `~/.config/kb/config.toml`, override with `KB_CONFIG`. Missing file = defaults; unknown keys and
 wrong types are errors. `kb config init` writes this file, `kb config show` prints the effective
@@ -38,8 +38,9 @@ timeout = 10                             # seconds per RPC call
 [sources.git.default]                    # one table per repo: [sources.git.<name>]
 enabled = false
 path = ""                                # the checkout; empty = the [scopes] path of scope
-scope = ""                               # kb scope the decision records get, one source per scope
-prefix = ""                              # keys <prefix>-ADR-<file number>: KB-ADR-11
+scope = ""                               # kb scope the records get, one source per scope
+prefix = ""                              # docs/adr keyed <prefix>-ADR-<n>: KB-ADR-11; empty = none
+glossary = "CONTEXT.md"                  # one term record per **Term**:; empty = none
 
 [adr.prefixes]                           # scope = "PREFIX": kb add --kind adr issues PREFIX-ADR-<n>
 # my-project = "MYP"
@@ -69,8 +70,10 @@ dir = "~/kb-backups"
 The scope of every enabled Odoo source must be `global` or a `[scopes]` name, and no two enabled
 sources may share one; both are checked when the config loads. A disabled source is not checked.
 The same holds for the git sources, whose scope may also be `personal`; a git source bound to
-`global` or `personal` names its `path`. Every key prefix (a git source's `prefix`, an
-`[adr.prefixes]` value) is upper case letters and digits, a letter first, and given once:
+`global` or `personal` names its `path`. An enabled git source reads something: a `prefix`
+(`docs/adr`), a `glossary` (a file of the repository, relative, `CONTEXT.md` unless it names
+another), or both; with both empty it is an error. Every key prefix (a git source's `prefix`,
+an `[adr.prefixes]` value) is upper case letters and digits, a letter first, and given once:
 [Decision records](#decision-records).
 
 ### Registering a project
@@ -103,6 +106,19 @@ developer never edits the file for it.
   with `--force`: change that by hand.
 - **A prefix another source holds** exits 6 and writes nothing: the file is written only when it
   loads with the change.
+- **A git source without a prefix** (one `kb scope glossary` wrote) keeps no decision records:
+  `kb scope adr NAME PREFIX` takes a prefix in kb beside it, `--git` adds the prefix to it.
+
+`kb scope glossary NAME [--file CONTEXT.md]` makes the scope NAME read its
+[domain glossary](#the-glossary) from its repository: the git source `[sources.git.NAME]`,
+`enabled = true`, `scope = "NAME"`, `glossary = "FILE"`. A `prefix` and a `path` already in the
+table stay as they are, so a project in git mode keeps its decision records and a project in kb
+or Odoo mode gets a source that reads the glossary alone.
+- **Re-running is safe.** The table reading that file already (a table without `glossary` reads
+  `CONTEXT.md`) exits 0 and writes nothing; another `--file` rewrites the line.
+- **NAME must be a scope already**, and FILE a path inside the repository (relative, no `..`):
+  exit 2 otherwise.
+- **Another enabled git source bound to NAME** exits 6 and writes nothing: one source per scope.
 
 ## Environment
 
@@ -306,26 +322,41 @@ mount (a synced Drive folder) refuses chmod, so keep it on a local filesystem.
 ## Git sources
 
 One table per repository, `[sources.git.<name>]`, each bound to one kb scope: the decision
-records of a project in git mode. Keys a table leaves out come from the defaults above. `kb scope adr NAME PREFIX --git`
-writes one for you ([Registering a project](#registering-a-project)).
+records of a project in git mode (with a `prefix`) and the project's
+[domain glossary](#the-glossary) (with a `glossary`, `CONTEXT.md` by default). Keys a table
+leaves out come from the defaults above. `kb scope adr NAME PREFIX --git` and
+`kb scope glossary NAME` write one for you ([Registering a project](#registering-a-project)).
 
 ```toml
 [scopes]
 kb = "~/projects/kb"
+shop = "~/projects/shop"
 
 [sources.git.kb]
 enabled = true
 scope = "kb"          # path left out: the scope's [scopes] path
-prefix = "KB"         # KB-ADR-11 for docs/adr/0011-<slug>.md
+prefix = "KB"         # KB-ADR-11 for docs/adr/0011-<slug>.md; CONTEXT.md read too
+
+[sources.git.shop]
+enabled = true
+scope = "shop"        # no prefix: its decision records live elsewhere (Odoo, kb)
+glossary = "docs/glossary.md"
 ```
 
 `kb sync git` syncs the enabled source bound to the scope of the current directory, with the
 same `--scope`, `--all`, `--dry-run` and `--json` as `kb sync odoo`: outside every scope, or in
 a scope no git source is bound to, it prints nothing and exits 0, so a project's session hook
-can run it beside `kb sync odoo`. It prints
-`git: 11 decision records, 1 new, 0 updated, 0 archived` (`git (<name>): …` with more than one
-source enabled), and `skipped: <file> (<why>); …` after the counts when files were skipped.
-A failure is one line on stderr, the next source still runs, and the exit is 0.
+can run it beside `kb sync odoo`. Per source it reads the decision records first and then the
+glossary, in one transaction, and prints a line for each:
+`git: 11 decision records, 1 new, 0 updated, 0 archived` when the source has a prefix and
+`git: 16 terms, 1 new, 2 updated, 0 archived` when it has a glossary (`git (<name>): …` with
+more than one source enabled), with `skipped: <what> (<why>); …` after the counts when
+something was skipped and, on the terms line, `warnings: …` when the file holds lines kb could
+not read. A source with a prefix whose repository has no glossary file prints the decision
+record line alone, until the missing file archives terms; without a prefix the terms line ends
+in `no CONTEXT.md at origin/main`. Under `--json` the decision records' counts stay at the top
+level and the terms' are under `terms` (with `warnings` and `missing`). A failure is one line
+on stderr, the next source still runs, and the exit is 0.
 
 The sync reads the files with git itself, at `origin/<default branch>` as the checkout last
 fetched it: the default branch is `refs/remotes/origin/HEAD`, which a clone sets (`git remote
@@ -353,6 +384,59 @@ with `#` comments. A file without a known `state`, with a front matter kb cannot
 it does not know, or whose number another file has too, is skipped and named; its record, if
 it has one, stays as it is. A file gone from the branch archives its record (`gone from
 origin/main`).
+
+### The glossary
+
+A project keeps its domain language in a Markdown file of its repository, `CONTEXT.md` at the
+root by default: the canonical terms, what each means, and the words to avoid. The file is the
+truth and changes in the same pull requests as the code; kb reads it at the default branch,
+like `docs/adr`, into one read-only record of kind `term` per term, so `kb context` and
+`kb search` hand an agent a task's terms
+([model.md](model.md#glossary-terms), [adr/0012](adr/0012-the-glossary-stays-in-git-and-kb-reads-it-per-term.md)).
+
+```markdown
+# Shop Domain Language
+
+The words the shop uses. Lines before the first term are the intro, not a term.
+
+## Selling
+
+**Quotation**:
+A priced offer to a customer, before it is confirmed.
+_Model_: `shop.quote` + its PDF report (shop_sale)
+_Avoid_: offer, estimate
+_Areas_: shop_sale, crm
+
+**SO remainder** (agreed 2026-11-03, built in SHOP-12):
+What is left of a sales order once part of it shipped. See SHOP-ADR-3.
+```
+
+- **A term** is a line `**Name**:` or `**Name** (annotation):` alone. Its block runs to the
+  next term or the next Markdown heading; nothing inside a fenced code block is a heading.
+- **The record**: title the name (cut to 120 characters), key `<scope>:term:<name>`
+  (`external_id`, so `kb show shop:term:Quotation` works; the name is case-sensitive), slug
+  `<scope>_term_<name>`, body the block, with `(<annotation>)` as its first line when there is
+  one and `Section: <heading>` as its last when a `##` (or deeper) heading is above it; a `#`
+  heading is the file's title, no section.
+- **Area tags**: every module-like area of the scope's vocabulary (a name with `_`, as a
+  module's technical name has) whose name appears in the term as a whole word (case as written;
+  `_` and `-` belong to a word, so `shop_sale` is not `sale`), and the names on an optional
+  `_Areas_:` line (comma or space separated). A plain word area (`crm`, `pipeline`, `home`) is
+  prose as often as it is the area, so only the `_Areas_:` line gives it. A name there outside the
+  vocabulary is a warning naming the term; the term keeps its other areas. Synced tags are
+  remembered in `synced_tags` and follow the file; a tag added by hand stays.
+- **Links**: `RELATED` from the term to every record in its scope and `global` whose key it
+  names, a task's (`SHOP-12`) or a decision record's (`SHOP-ADR-3`, `SHOP-ADR-03` read as
+  `SHOP-ADR-3`); a key kb does not hold is skipped. The edges carry `origin: glossary-sync` and
+  are rebuilt on every sync: one to a record the term no longer names is removed.
+- **What the file changes**: an edited term is updated; a renamed one is a new record and the old
+  name's record is archived (`gone from origin/main`), as is a deleted one, and a term that
+  comes back is unarchived. A file absent at the branch holds no term, so every term record of
+  the scope is archived.
+- **What kb cannot read** is named in the sync's line: a name the file holds twice
+  (`skipped: Quotation (twice)`, both left out and the record kept as it is), and a line that
+  starts with `**` but is no term heading (`warnings: line 12 is no term heading: …`, a
+  definition on the heading's own line or a missing colon), whose term is not read.
 
 ## Decision records
 

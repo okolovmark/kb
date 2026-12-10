@@ -1,22 +1,24 @@
 """kb sync git: a repository's decision records, ``docs/adr/<number>-<slug>.md``, into
-read-only ``adr`` records of the source's scope.
+read-only ``adr`` records of the source's scope, and its domain glossary (``CONTEXT.md``) into
+read-only ``term`` records, one per term (kb.glossary).
 
 The files are read at ``origin/<default branch>`` as the checkout last fetched it, through git
 itself: the sync never fetches, and never reads the working tree or another branch, so a record
-in kb is one merged to the default branch. Each file carries a YAML front matter with its state
-and links (docs/adr/0011-kb-holds-every-decision-record.md).
+in kb is one merged to the default branch. Each decision record file carries a YAML front
+matter with its state and links (docs/adr/0011-kb-holds-every-decision-record.md); the glossary
+is read per term (docs/adr/0012-the-glossary-stays-in-git-and-kb-reads-it-per-term.md).
 """
 
 import datetime as dt
 import re
 import subprocess
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from neo4j import ManagedTransaction
 
-from kb import adr, records, tags
+from kb import adr, glossary, records, sync_odoo, tags
 from kb.config import Config, GitSource, git_path
 
 ADR_DIR = "docs/adr"
@@ -44,6 +46,16 @@ class AdrFile:
 
     name: str  # the file name, without docs/adr/
     text: str
+
+
+@dataclass(frozen=True)
+class Fetched:
+    """What one git source reads at the default branch."""
+
+    ref: str  # origin/<default branch>
+    files: list[AdrFile] | None  # docs/adr; None when the source has no prefix
+    # the glossary's text; None when the source names no glossary or the file is absent there
+    glossary: str | None = None
 
 
 def git(path: Path, *args: str, stdin: bytes | None = None) -> bytes:
@@ -100,6 +112,19 @@ def read_files(path: Path, ref: str) -> list[AdrFile]:
         files.append(AdrFile(name.removeprefix(f"{ADR_DIR}/"), text))
         at = end + 1 + size + 1
     return files
+
+
+def read_glossary(path: Path, ref: str, file: str) -> str | None:
+    """The glossary file *file* (a path in the repository) at *ref*; None when it is absent
+    there."""
+    name = str(PurePosixPath(file))
+    listed = git(path, "ls-tree", "-z", ref, "--", name).decode()
+    for entry in listed.split("\0"):
+        info, _, found = entry.partition("\t")
+        parts = info.split()
+        if found == name and len(parts) == 3 and parts[1] == "blob":  # noqa: PLR2004
+            return git(path, "cat-file", "blob", parts[2]).decode(errors="replace")
+    return None
 
 
 # --- front matter -----------------------------------------------------------------------
@@ -231,13 +256,16 @@ def file_row(file: AdrFile, number: int, prefix: str, vocab: tags.Vocabulary) ->
 # --- sync -------------------------------------------------------------------------------
 
 
-def fetch(cfg: Config, source: GitSource) -> tuple[str, list[AdrFile]]:
-    """The default branch of the source's checkout and its ``docs/adr`` files there."""
+def fetch(cfg: Config, source: GitSource) -> Fetched:
+    """The default branch of the source's checkout, its ``docs/adr`` files there when the source
+    has a prefix, and its glossary when it names one."""
     path = git_path(cfg, source)
     if path is None or not path.is_dir():
         raise SyncError(f"{path or source.path}: no such checkout")
     ref = default_branch(path)
-    return ref, read_files(path, ref)
+    files = read_files(path, ref) if source.prefix else None
+    text = read_glossary(path, ref, source.glossary) if source.glossary else None
+    return Fetched(ref, files, text)
 
 
 def upsert(
@@ -284,4 +312,36 @@ def upsert(
     )
     result.count = len(numbered)
     result.skipped = skipped
+    return result
+
+
+def upsert_terms(
+    tx: ManagedTransaction,
+    text: str | None,
+    cfg: Config,
+    source: GitSource,
+    *,
+    ref: str,
+    at: dt.datetime,
+    session: str | None,
+) -> glossary.Result:
+    """The glossary *text* as read-only term records of the source's scope (glossary.upsert),
+    linked to the records of its scope and global whose keys the terms name. A file absent at
+    the branch (*text* None) holds no term: the records of every one are archived as gone."""
+    try:
+        vocab = tags.load(cfg, source.scope)
+    except tags.VocabularyError as exc:
+        raise SyncError(str(exc)) from exc
+    result = glossary.upsert(
+        tx,
+        glossary.parse(text or ""),
+        scope=source.scope,
+        view=sync_odoo.view_of(source.scope),
+        vocab=vocab,
+        where=ref,
+        at=at,
+        session=session,
+    )
+    if text is None:
+        result.missing = f"no {source.glossary} at {ref}"
     return result
