@@ -174,3 +174,141 @@ def test_scope_of_matches_kb_cwd_resolution(tmp_path: Path) -> None:
     assert scopes.scope_of(table, root / "b" / "c") == "inner"
     assert scopes.scope_of(table, root) == "outer"
     assert scopes.scope_of(table, tmp_path) is None
+
+
+def test_adr_kb_mode_adds_one_line_and_is_idempotent(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED)
+    result = run(home, "scope", "adr", "acme-erp", "ACME")
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == (
+        f"scope acme-erp keys its decision records in kb as ACME-ADR-<n> ({file})"
+    )
+    after = file.read_text()
+    assert after == HAND_EDITED + '\n[adr.prefixes]\nacme-erp = "ACME"\n'
+    assert load(path=file, home=home).adr.prefixes == {"acme-erp": "ACME"}
+    again = run(home, "--json", "scope", "adr", "acme-erp", "ACME")
+    assert again.exit_code == 0, again.output
+    assert json.loads(again.output) == {
+        "action": "exists",
+        "name": "acme-erp",
+        "prefix": "ACME",
+        "mode": "kb",
+        "file": str(file),
+    }
+    assert file.read_text() == after
+
+
+def test_adr_kb_mode_writes_into_an_existing_table(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED + '\n[adr.prefixes]   # mine\npersonal = "ME"\n\n[index]\n')
+    result = run(home, "scope", "adr", "acme-erp", "ACME")
+    assert result.exit_code == 0, result.output
+    assert file.read_text() == (
+        HAND_EDITED + '\n[adr.prefixes]   # mine\npersonal = "ME"\nacme-erp = "ACME"\n\n[index]\n'
+    )
+
+
+def test_adr_git_mode_adds_a_source_reading_the_scope_s_checkout(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED)
+    result = run(home, "scope", "adr", "acme-erp", "ACME", "--git")
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == (
+        f"scope acme-erp keys its decision records from git as ACME-ADR-<n> ({file})"
+    )
+    assert file.read_text() == HAND_EDITED + (
+        '\n[sources.git.acme-erp]\nenabled = true\nscope = "acme-erp"\nprefix = "ACME"\n'
+    )
+    cfg = load(path=file, home=home)
+    source = cfg.sources.git["acme-erp"]
+    assert (source.enabled, source.scope, source.prefix) == (True, "acme-erp", "ACME")
+    again = run(home, "scope", "adr", "acme-erp", "ACME", "--git")
+    assert again.exit_code == 0, again.output
+    assert (
+        again.output.strip()
+        == "scope acme-erp already keys its decision records from git as ACME-ADR-<n>"
+    )
+
+
+def test_adr_git_mode_enables_a_disabled_table_and_keeps_its_path(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    text = HAND_EDITED + '\n[sources.git.acme-erp]\nenabled = false\npath = "~/projects/acme-erp"\n'
+    file.write_text(text)
+    result = run(home, "--json", "scope", "adr", "acme-erp", "ACME", "--git")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["action"] == "added"
+    assert file.read_text() == HAND_EDITED + (
+        '\n[sources.git.acme-erp]\nenabled = true\npath = "~/projects/acme-erp"\n'
+        'scope = "acme-erp"\nprefix = "ACME"\n'
+    )
+
+
+def test_adr_refuses_another_prefix_unless_forced(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED + '\n[adr.prefixes]\nacme-erp = "ACME"\n')
+    before = file.read_text()
+    refused = run(home, "scope", "adr", "acme-erp", "ERP")
+    assert refused.exit_code == EXIT_SCOPE_CONFLICT
+    assert "already has the prefix 'ACME'; --force rewrites it to 'ERP'" in refused.output
+    assert file.read_text() == before
+    forced = run(home, "scope", "adr", "acme-erp", "ERP", "--force")
+    assert forced.exit_code == 0, forced.output
+    assert (
+        forced.output.strip() == "scope acme-erp now keys its decision records in kb as ERP-ADR-<n>"
+    )
+    assert file.read_text() == before.replace('"ACME"', '"ERP"')
+
+
+def test_adr_refuses_the_other_mode(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED + '\n[adr.prefixes]\nacme-erp = "ACME"\n')
+    before = file.read_text()
+    refused = run(home, "scope", "adr", "acme-erp", "ACME", "--git", "--force")
+    assert refused.exit_code == EXIT_SCOPE_CONFLICT
+    assert (
+        "keeps its decision records in kb ([adr.prefixes]); change that by hand" in refused.output
+    )
+    assert file.read_text() == before
+
+
+def test_adr_refuses_a_prefix_another_source_holds(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    text = (
+        HAND_EDITED.replace("# old-thing", 'shop = "~/projects/shop"\n# old-thing')
+        + '\n[adr.prefixes]\nshop = "ACME"\n'
+    )
+    file.write_text(text)
+    refused = run(home, "scope", "adr", "acme-erp", "ACME", "--git")
+    assert refused.exit_code == EXIT_SCOPE_CONFLICT
+    assert f"{file} would not load with it, nothing written: " in refused.output
+    assert "the prefix 'ACME' is already" in refused.output
+    assert file.read_text() == text
+    assert not file.with_name(f"{file.name}.new").exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("acme-erp", "acme"), "upper case letters and digits, a letter first"),
+        (("acme-erp", "1A"), "upper case letters and digits, a letter first"),
+        (("shop", "SHOP"), "scope 'shop' is not in [scopes]: kb scope add shop PATH first"),
+    ],
+)
+def test_adr_refuses_a_bad_prefix_or_an_unknown_scope(
+    env: tuple[Path, Path], args: tuple[str, str], message: str
+) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED)
+    result = run(home, "scope", "adr", *args)
+    assert result.exit_code == 2
+    assert message in result.output
+    assert file.read_text() == HAND_EDITED
