@@ -89,6 +89,21 @@ and comment of the file as it was, so a hand-edited config stays readable.
 same rule every command uses for the current directory) and exits 3 when it is in none, which is
 how a project's session hook can tell that the project is not registered yet.
 
+`kb scope adr NAME PREFIX` gives the scope NAME its [decision record](#decision-records) key
+prefix: `NAME = "PREFIX"` in `[adr.prefixes]`, for a project in kb mode. With `--git` it writes
+the [git source](#git-sources) `[sources.git.NAME]` instead (`enabled = true`, `scope = "NAME"`,
+`prefix = "PREFIX"`; a `path` already in the table stays, none means the scope's own checkout),
+for a project in git mode. A project's setup script runs it after `kb scope add`, so the
+developer never edits the file for it.
+- **Re-running is safe.** The same prefix again exits 0 and writes nothing.
+- **NAME must be a scope already.** A NAME missing from `[scopes]`, or a prefix kb cannot take
+  (upper case letters and digits, a letter first), exits 2.
+- **Another prefix for NAME** exits 6: the keys of its records would change. `--force` rewrites it.
+- **The other mode** (a `--git` for a scope in `[adr.prefixes]`, or the reverse) exits 6, even
+  with `--force`: change that by hand.
+- **A prefix another source holds** exits 6 and writes nothing: the file is written only when it
+  loads with the change.
+
 ## Environment
 
 - `KB_CONFIG` — the config file to read instead of `~/.config/kb/config.toml`.
@@ -291,7 +306,8 @@ mount (a synced Drive folder) refuses chmod, so keep it on a local filesystem.
 ## Git sources
 
 One table per repository, `[sources.git.<name>]`, each bound to one kb scope: the decision
-records of a project in git mode. Keys a table leaves out come from the defaults above.
+records of a project in git mode. Keys a table leaves out come from the defaults above. `kb scope adr NAME PREFIX --git`
+writes one for you ([Registering a project](#registering-a-project)).
 
 ```toml
 [scopes]
@@ -341,7 +357,7 @@ origin/main`).
 ## Decision records
 
 A project in kb mode keeps its decision records in kb alone. `[adr.prefixes]` gives a scope its
-key prefix:
+key prefix (`kb scope adr NAME PREFIX` writes the line):
 
 ```toml
 [adr.prefixes]

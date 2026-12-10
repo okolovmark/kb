@@ -151,8 +151,8 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | `calendar.country` | `PH` | whose public holidays are not working days |
 | `escalation.*` | 14/7/2 calendar days, 5/10/15 working days | when each schedule starts speaking up |
 | `sources.odoo.<name>.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them, and the project's decision records; one source per Odoo, each bound to a scope |
-| `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records, from the default branch; one source per scope |
-| `adr.prefixes` | empty | scope to key prefix: `kb add --kind adr` there issues `<prefix>-ADR-<n>` |
+| `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records, from the default branch; one source per scope; `kb scope adr NAME PREFIX --git` writes one |
+| `adr.prefixes` | empty | scope to key prefix: `kb add --kind adr` there issues `<prefix>-ADR-<n>`; `kb scope adr NAME PREFIX` writes one |
 | `neo4j.tx_log_preallocate` | `false` | `true` restores Neo4j's 256 MiB of empty space per transaction log |
 
 Every key, the Odoo sources and the per-record overrides are in

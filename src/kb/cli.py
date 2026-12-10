@@ -332,7 +332,11 @@ class ScopeTakenError(click.ClickException):
     exit_code = EXIT_SCOPE_CONFLICT
 
 
-@main.group("scope", help="Project scopes in [scopes]: register, list, find a path's.")
+@main.group(
+    "scope",
+    help="Project scopes in [scopes]: register, list, find a path's, give one a decision-record "
+    "key prefix.",
+)
 def scope_group() -> None:
     """Group for the scope subcommands."""
     pass
@@ -370,6 +374,65 @@ def scope_add(app: App, name: str, path: str, force: bool) -> None:
         f"scope {outcome.name} {words[outcome.action]} {outcome.path}"
         if outcome.action != "added"
         else f"scope {outcome.name} added: {outcome.path} ({file})",
+    )
+
+
+@scope_group.command(
+    "adr",
+    help="Give scope NAME its decision-record key prefix: in [adr.prefixes], or with --git as "
+    "the git source [sources.git.NAME]; safe to re-run.",
+)
+@click.argument("name")
+@click.argument("prefix")
+@click.option("--git", "git", is_flag=True, help="Read NAME's records from its docs/adr in git.")
+@click.option("--force", is_flag=True, help="Rewrite the prefix NAME already has.")
+@pass_app
+def scope_adr(app: App, name: str, prefix: str, git: bool, force: bool) -> None:
+    """Write one line of [adr.prefixes] or one [sources.git.NAME] table; the rest stays.
+
+    Exit 0 when written or already there; 6 when NAME has another prefix (without --force),
+    keeps its records the other way, or the file would not load with it (PREFIX another
+    source's); 2 for a prefix kb cannot take or a NAME that is no scope. Nothing is written
+    unless the new file loads.
+    """
+    file = config_path(app.home)
+    before = file.read_text() if file.exists() else None
+    try:
+        text, outcome = scopes.set_adr(before, name, prefix, git=git, force=force)
+    except scopes.PrefixConflictError as exc:
+        raise ScopeTakenError(str(exc)) from exc
+    except scopes.ScopeNameError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if outcome.action != "exists":
+        file.parent.mkdir(parents=True, exist_ok=True)
+        trial = file.with_name(f"{file.name}.new")
+        trial.write_text(text)
+        try:
+            load(path=trial, home=app.home)
+        except ConfigError as exc:
+            trial.unlink()
+            reason = str(exc).replace(str(trial), str(file))
+            raise ScopeTakenError(
+                f"{file} would not load with it, nothing written: {reason}"
+            ) from exc
+        trial.replace(file)
+        # the loaded config predates the write; nothing else in this run reads it again
+        app._cfg = None
+    how = "from git" if git else "in kb"
+    words = {
+        "added": f"keys its decision records {how} as {outcome.prefix}-ADR-<n> ({file})",
+        "updated": f"now keys its decision records {how} as {outcome.prefix}-ADR-<n>",
+        "exists": f"already keys its decision records {how} as {outcome.prefix}-ADR-<n>",
+    }
+    app.emit(
+        {
+            "action": outcome.action,
+            "name": outcome.name,
+            "prefix": outcome.prefix,
+            "mode": outcome.mode,
+            "file": str(file),
+        },
+        f"scope {outcome.name} {words[outcome.action]}",
     )
 
 

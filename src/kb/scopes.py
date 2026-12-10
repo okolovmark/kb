@@ -1,7 +1,9 @@
-"""``[scopes]`` in the config file: register a project path, list them, find a path's scope.
+"""``[scopes]`` in the config file: register a project path, list them, find a path's scope;
+and a scope's decision-record key prefix, in ``[adr.prefixes]`` or a ``[sources.git.<name>]``.
 
-The config file is edited by hand, so ``add`` changes it as text: one line inserted or one
-line rewritten inside ``[scopes]``, every other line and comment left as it was.
+The config file is edited by hand, so ``add`` and ``set_adr`` change it as text: one line
+inserted or one line rewritten (one table added for a git source), every other line and
+comment left as it was.
 """
 
 import json
@@ -10,12 +12,13 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from kb.config import render_default
+from kb.config import PREFIX_RE, render_default
 
 NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 # scope names kb gives a meaning of its own; a project must not take them
 RESERVED = frozenset({"global", "personal", "all"})
 HEADER_RE = re.compile(r"^\s*\[\s*scopes\s*\]\s*(#.*)?$")
+ADR_HEADER_RE = re.compile(r"^\s*\[\s*adr\s*\.\s*prefixes\s*\]\s*(#.*)?$")
 TABLE_RE = re.compile(r"^\s*\[")
 
 
@@ -27,6 +30,10 @@ class ScopeNameError(Exception):
     """A name or path ``add`` cannot take at all."""
 
 
+class PrefixConflictError(Exception):
+    """The scope has another prefix already, or keeps its decision records the other way."""
+
+
 @dataclass(frozen=True)
 class Outcome:
     """What ``add`` did: ``added``, ``exists`` (nothing written) or ``updated`` (--force)."""
@@ -34,6 +41,16 @@ class Outcome:
     action: str
     name: str
     path: str
+
+
+@dataclass(frozen=True)
+class AdrOutcome:
+    """What ``set_adr`` did, as ``Outcome``; ``mode`` is ``git`` or ``kb``."""
+
+    action: str
+    name: str
+    prefix: str
+    mode: str
 
 
 def display(path: Path, home: Path) -> str:
@@ -97,14 +114,21 @@ def _check(current: dict[str, Path], name: str, path: Path, home: Path, *, force
     return False
 
 
-def _place(text: str, name: str, entry: str) -> tuple[str, str]:
-    """*text* with *entry* written into [scopes]: NAME's line rewritten, else one line added."""
+def _place(
+    text: str,
+    name: str,
+    entry: str,
+    header_re: re.Pattern[str] = HEADER_RE,
+    header: str = "[scopes]",
+) -> tuple[str, str]:
+    """*text* with *entry* written into *header*'s table (``[scopes]`` unless named): NAME's
+    line rewritten, else one line added; the table is added at the end when the file lacks it."""
     lines = text.splitlines(keepends=True)
-    head = next((i for i, line in enumerate(lines) if HEADER_RE.match(line)), None)
+    head = next((i for i, line in enumerate(lines) if header_re.match(line)), None)
     if head is None:
         tail = "" if text.endswith("\n") or not text else "\n"
         sep = "\n" if text.strip() else ""
-        return f"{text}{tail}{sep}[scopes]\n{entry}\n", "added"
+        return f"{text}{tail}{sep}{header}\n{entry}\n", "added"
     end = next((i for i in range(head + 1, len(lines)) if TABLE_RE.match(lines[i])), len(lines))
     key_re = re.compile(rf'^\s*("?){re.escape(name)}\1\s*=')
     for i in range(head + 1, end):
@@ -143,3 +167,85 @@ def add(text: str | None, name: str, path: Path, home: Path, *, force: bool) -> 
     entry = f"{name} = {json.dumps(shown, ensure_ascii=False)}"
     new, action = _place(text, name, entry)
     return new, Outcome(action, name, shown)
+
+
+def _git_header_re(name: str) -> re.Pattern[str]:
+    return re.compile(rf'^\s*\[\s*sources\s*\.\s*git\s*\.\s*("?){re.escape(name)}\1\s*\]\s*(#.*)?$')
+
+
+def _set_table(text: str, header_re: re.Pattern[str], header: str, values: dict[str, str]) -> str:
+    """*text* with each ``key = value`` of *values* in the table *header*: a key's line
+    rewritten, else added after the table's last line; the table is added at the end of the
+    file when it lacks it. Every other line, the table's other keys included, stays."""
+    lines = text.splitlines(keepends=True)
+    head = next((i for i, line in enumerate(lines) if header_re.match(line)), None)
+    if head is None:
+        tail = "" if text.endswith("\n") or not text else "\n"
+        sep = "\n" if text.strip() else ""
+        body = "".join(f"{key} = {value}\n" for key, value in values.items())
+        return f"{text}{tail}{sep}{header}\n{body}"
+    end = next((i for i in range(head + 1, len(lines)) if TABLE_RE.match(lines[i])), len(lines))
+    for key, value in values.items():
+        key_re = re.compile(rf"^\s*{re.escape(key)}\s*=")
+        hit = next((i for i in range(head + 1, end) if key_re.match(lines[i])), None)
+        if hit is not None:
+            lines[hit] = f"{key} = {value}\n"
+            continue
+        last = max((i for i in range(head + 1, end) if lines[i].strip()), default=head)
+        if not lines[last].endswith("\n"):
+            lines[last] += "\n"
+        lines.insert(last + 1, f"{key} = {value}\n")
+        end += 1
+    return "".join(lines)
+
+
+def set_adr(
+    text: str | None, name: str, prefix: str, *, git: bool, force: bool
+) -> tuple[str, AdrOutcome]:
+    """The config text with the decision-record key prefix of scope NAME, and what changed.
+
+    kb mode (``git`` false): ``NAME = "PREFIX"`` in ``[adr.prefixes]``. Git mode: the table
+    ``[sources.git.NAME]`` enabled, bound to scope NAME, with that prefix; its ``path`` is left
+    as it is, so a new table reads the scope's own checkout. NAME must already be a scope in
+    ``[scopes]``. Raises ScopeNameError for a prefix or a scope kb cannot take, and
+    PrefixConflictError when NAME has another prefix (``force`` rewrites it, and the keys of
+    its records change with it) or keeps its records the other way. Whether another source
+    holds PREFIX is for the caller to learn by loading the result.
+    """
+    mode = "git" if git else "kb"
+    if not PREFIX_RE.fullmatch(prefix):
+        raise ScopeNameError(
+            f"prefix {prefix!r}: upper case letters and digits, a letter first (KIO, NXA, KB)"
+        )
+    text = render_default() if text is None else text
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ScopeNameError(f"the config file is not valid TOML: {exc}") from exc
+    if name not in data.get("scopes", {}):
+        raise ScopeNameError(f"scope {name!r} is not in [scopes]: kb scope add {name} PATH first")
+    kb_prefix = data.get("adr", {}).get("prefixes", {}).get(name)
+    table = data.get("sources", {}).get("git", {}).get(name)
+    table = table if isinstance(table, dict) else {}
+    git_prefix = table.get("prefix") if table.get("enabled") is True else None
+    current, other = (git_prefix, kb_prefix) if git else (kb_prefix, git_prefix)
+    if other is not None:
+        where = "[adr.prefixes]" if git else f"[sources.git.{name}]"
+        kept = "in kb" if git else "in git"
+        raise PrefixConflictError(
+            f"scope {name!r} keeps its decision records {kept} ({where}); change that by hand"
+        )
+    if current == prefix and (not git or table.get("scope") == name):
+        return text, AdrOutcome("exists", name, prefix, mode)
+    if current is not None and current != prefix and not force:
+        raise PrefixConflictError(
+            f"scope {name!r} already has the prefix {current!r}; --force rewrites it to "
+            f"{prefix!r}, and the keys of its decision records change with it"
+        )
+    if git:
+        values = {"enabled": "true", "scope": json.dumps(name), "prefix": json.dumps(prefix)}
+        new = _set_table(text, _git_header_re(name), f"[sources.git.{name}]", values)
+    else:
+        entry = f"{name} = {json.dumps(prefix)}"
+        new, _ = _place(text, name, entry, ADR_HEADER_RE, "[adr.prefixes]")
+    return new, AdrOutcome("added" if current is None else "updated", name, prefix, mode)
