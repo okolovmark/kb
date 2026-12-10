@@ -1,3 +1,8 @@
+---
+state: accepted
+date: 2026-09-11
+areas: [kb]
+---
 # 0004 Raw Cypher, read and write
 
 Date: 2026-09-11

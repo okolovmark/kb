@@ -1,3 +1,8 @@
+---
+state: accepted
+date: 2026-09-13
+areas: [kb]
+---
 # 0005 Records, events and links in the graph
 
 Date: 2026-09-13

@@ -1,3 +1,8 @@
+---
+state: accepted
+date: 2026-09-11
+areas: [kb]
+---
 # 0002 Urgency is a function, not a column
 
 Date: 2026-09-11

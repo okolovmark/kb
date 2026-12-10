@@ -1,3 +1,8 @@
+---
+state: accepted
+date: 2026-10-22
+areas: [kb]
+---
 # 0006 Search stays lexical, with the summary indexed
 
 Date: 2026-10-22

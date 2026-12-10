@@ -1,3 +1,8 @@
+---
+state: accepted
+date: 2026-09-11
+areas: [kb]
+---
 # 0001 Neo4j Community is the canonical store
 
 Date: 2026-09-11
