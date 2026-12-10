@@ -1,11 +1,12 @@
 # The model
 
 Records and their properties, the five kinds of schedule and the urgency each produces, events,
-relationships, decision records, sessions, and the commands that work on them. Back to the
-[README](../README.md).
+relationships, decision records, glossary terms, sessions, and the commands that work on them.
+Back to the [README](../README.md).
 
 Records are addressed by id, slug or key (`external_id`: a ticket's `SHOP-1204`, a decision
-record's `SHOP-ADR-42`); a key several records in the view carry is refused, naming them.
+record's `SHOP-ADR-42`, a glossary term's `shop:term:Quotation`); a key several records in the
+view carry is refused, naming them.
 Mutating commands print `[id] title (slug)`; `--json` (before or after the command name) prints
 the record instead. Errors are one line, exit 1 (usage errors 2; 4 when a tag is refused, 5 when
 `add` finds a duplicate). Every command takes `--help`.
@@ -13,7 +14,7 @@ the record instead. Errors are one line, exit 1 (usage errors 2; 4 when a tag is
 ## Records
 
 Every record is `(:Record)` plus one kind label: `Task`, `Note`, `Howto`, `Feedback`, `Reference`,
-`Decision`, `Adr`, `Session`. Properties: `id` (from the Counter), `slug` (unique; derived from the
+`Decision`, `Adr`, `Term`, `Session`. Properties: `id` (from the Counter), `slug` (unique; derived from the
 title for every kind but Task), `kind`, `scope` (`global`, `personal` or a `[scopes]` name), `title`
 (120 chars), `summary` (optional one line; `index` prints it in place of the title, `show` under
 it), `body` (markdown), `created_at`, `updated_at`, `pinned` (default true for Feedback),
@@ -23,9 +24,11 @@ levels has none and counts as normal), `tags`, `source` (`manual` | `odoo` | `gi
 (`odoo-sync` on records the sync created) and, where the Odoo has them, `brief` (the task as
 Markdown), `estimate` (hours), `open_questions` and `odoo_tags` (the tags the sync gave the record,
 the only ones it takes away again): [configuration.md](configuration.md#odoo-sources). A decision
-record has properties of its own: [Decision records](#decision-records).
+record has properties of its own: [Decision records](#decision-records); a glossary term comes
+from its repository only: [Glossary terms](#glossary-terms).
 
-`kb add TITLE` creates one, a task unless `--kind` says otherwise, with the scope from `--scope`,
+`kb add TITLE` creates one, a task unless `--kind` says otherwise (any kind but `term`, which
+`kb sync git` writes, and `session`, which `kb session open` does), with the scope from `--scope`,
 else the cwd inside a `[scopes]` path, else an error. Its other flags: `--body TEXT|-`,
 `--body-file F`, `--summary S`, `--slug S`, `--pin/--no-pin`, `--critical` (pinned at level
 critical, implies `--pin`; neither applies to a task), `--tag T` (repeatable, from the
@@ -71,7 +74,8 @@ schedule flags below, `--source odoo --external-id X`, `--journal-ref R`, `--dis
   id), then `## Recent` (the rest by `updated_at`), as lines `- [id] slug — summary` (the title
   when there is no summary, cut at 160 characters with `…`); a critical record reads
   `- [id] CRITICAL slug — summary`. Every record line starts with `- [`, which is how a hook
-  finds the Pinned rules. Kinds default to `feedback,note,howto,reference,decision`. N is the
+  finds the Pinned rules. Kinds default to `feedback,note,howto,reference,decision`: no decision
+  records, no glossary terms. N is the
   total line budget, pinned first, so a short budget drops normal rules before critical ones
   (`[index].budget_lines`, N >= 1). `--json` prints `{date, scope, pinned, recent}`, each entry
   `{id, kind, scope, slug, title, summary, pin_level}`, cut where the text is cut; on an error
@@ -105,7 +109,8 @@ records of that type from any area, so a rule about migrations reaches every tas
   file is left alone.
 - `kb context REF [--scope S]` — what to read before working on a record: its area tags, its type
   tags (a `types:` line, only when it has some), then every knowledge record (note, feedback, howto,
-  reference, decision, and the live decision records, `adr`, a draft marked `(draft)`) in the view
+  reference, decision, the live decision records, `adr`, a draft marked `(draft)`, and the live
+  glossary terms, `term`) in the view
   sharing an area or a type, as `[id] kind title — summary`, most shared areas first, then most
   shared types, then critical, then pinned, then most recently updated, then the other open tasks in
   its areas (types pull no tasks). `--json` prints `{id, kind, scope, title, areas, types,
@@ -152,8 +157,8 @@ howtos in the view,
   appears), and a note of finished work: every task it is linked to closed 14 days ago or more, the
   note unchanged since, no live knowledge record linked to it.
 
-Each proposal carries its records, a reason and the commands. Tasks, sessions and decision records
-(`adr`) never appear; a decision is never merged or condensed. The plugin skill `kb-consolidate`
+Each proposal carries its records, a reason and the commands. Tasks, sessions, decision records
+(`adr`) and glossary terms (`term`) never appear; a decision is never merged or condensed. The plugin skill `kb-consolidate`
 puts the proposals in front of the user and applies only what they approve.
 
 ## Schedules and urgency
@@ -230,7 +235,9 @@ Relationships between records are a closed vocabulary: `RELATED`, `SUPERSEDES`, 
 `kb unlink A TYPE B` manage them by hand; a type outside the vocabulary is an error. `kb sync odoo`
 draws `PART_OF` (child to parent) and `BLOCKS` (blocker to blocked) between synced tasks, marked
 `origin: odoo-sync`, and removes only edges it marked; it and `kb sync git` (`origin: git-sync`)
-draw `SUPERSEDES` and `RELATED` between decision records the same way. The reasoning
+draw `SUPERSEDES` and `RELATED` between decision records the same way, and `kb sync git` draws
+`RELATED` from a glossary term to the records whose keys it names (`origin: glossary-sync`). The
+reasoning
 is in [adr/0005-records-events-and-links-in-the-graph.md](adr/0005-records-events-and-links-in-the-graph.md).
 
 ## Decision records
@@ -261,8 +268,8 @@ A replacement `SUPERSEDES` what it replaces; an amendment is `RELATED` to what i
 
 An archived record is found with `kb search --all` and left out of `kb context`. A synced record
 (odoo, git) is a read-only copy: the sync writes its title, body, state and archive, and `edit`
-of its title, body or state, `append`, `archive`, `supersede` and `merge` refuse it, naming
-where it is changed. Its tags and summary are kb's: `edit --tag` and `--summary` work, and a tag
+of its title, body or state, `append`, `archive`, `supersede`, `merge`, `done`, `skip`, `snooze`
+and `promote` refuse it, naming where it is changed. Its tags and summary are kb's: `edit --tag` and `--summary` work, and a tag
 added by hand stays. A record gone from its source is archived (`gone from Odoo`,
 `gone from origin/main`). An unchanged record is not written at all. What each sync reads:
 [configuration.md](configuration.md#odoo-sources) and
@@ -279,6 +286,35 @@ In kb mode kb issues the key, from the scope's prefix in `[adr.prefixes]`
   (archived), or `superseded`, refused until a record supersedes it: `kb supersede OLD NEW`
   draws the edge, archives OLD and makes it superseded. Back to draft or accepted, an archived
   record is live again. `--title` keeps the key at the head of the title.
+
+## Glossary terms
+
+A glossary term is a record of kind `term` (label `Term`): one term of a project's domain
+glossary, the Markdown file its repository keeps (`CONTEXT.md` at the root by default), read by
+`kb sync git` from the default branch. The file is the truth and changes with the code; kb holds
+a copy per term so `kb context` hands an agent the terms of a task's areas and
+`kb search --kind term` finds one. Reasoning:
+[adr/0012](adr/0012-the-glossary-stays-in-git-and-kb-reads-it-per-term.md); the file's format
+and what the sync reads: [configuration.md](configuration.md#the-glossary).
+
+- **Identity**: the term's name within its scope, case-sensitive. `external_id` is
+  `<scope>:term:<name>`, which no task's or decision record's key can be; the title is the name,
+  the slug `<scope>_term_<name>`, `source` is `git`, `origin` `glossary-sync`.
+- **Body**: the term's block, its annotation as a first line `(<annotation>)`, its section as a
+  last line `Section: <heading>`.
+- **Tags**: the scope's areas named in the term, and those on its `_Areas_:` line;
+  `synced_tags` holds the ones the sync gave, the only ones it takes away again.
+- **Links**: `RELATED` to the tasks and decision records in its scope and `global` whose keys
+  it names, rebuilt on every sync.
+- **Live or archived**: a term gone from the file (deleted, or renamed: the new name is a new
+  record) is archived, `gone from origin/main`; back in the file, it is live again.
+
+A term is a read-only copy: `edit` of its title or body, `append`, `archive`, `supersede`,
+`merge`, `done`, `skip`, `snooze` and `promote` refuse it, naming the glossary. Its tags and
+summary are kb's: `edit --tag` and `--summary` work, and a tag added by hand stays. `kb add`
+does not take the kind. Terms stay out of `kb index` (unless `--kinds` names `term`), of
+`kb today` and `kb next`, and of `kb consolidate`; `kb context` lists the live ones with the
+other knowledge, and `kb add`'s duplicate check never compares a note with one.
 
 ## Scopes and the view
 

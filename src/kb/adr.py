@@ -21,7 +21,6 @@ from kb.changes import Change
 LINK_OWNERS = {"SUPERSEDES": "b", "RELATED": "a"}
 # written on the record for the sync, never shown as a change of its own
 BOOKKEEPING = frozenset({"synced_tags", "odoo_id", "odoo_write_date", "archived_at"})
-SOURCE_NAMES = {"odoo": "Odoo", "git": "its repository's docs/adr"}
 
 
 @dataclass
@@ -114,16 +113,6 @@ def issue_key(tx: ManagedTransaction, prefix: str) -> str:
     number = max(highest, issued) + 1
     records.set_meta(tx, name, value=number)
     return records.adr_key(prefix, number)
-
-
-def read_only(rec: records.Record, what: str) -> None:
-    """Refuse a write to a synced decision record: its source is the truth."""
-    if rec.kind == "adr" and rec.source != "manual":
-        raise records.RecordError(
-            f"[{rec.id}] {rec.external_id} is a read-only copy: {what} it in "
-            f"{SOURCE_NAMES.get(rec.source, rec.source)}, the next kb sync {rec.source} "
-            "brings it here"
-        )
 
 
 def state_changes(
@@ -276,18 +265,27 @@ def _changes(current: records.Record, row: Row, at: dt.datetime) -> dict[str, An
         changed["accepted_on"] = row.accepted_on
     if row.task_keys is not None and current.task_keys != row.task_keys:
         changed["task_keys"] = row.task_keys
-    dropped = {t for t in current.synced_tags if t not in row.areas}
-    tags = [t for t in current.tags if t not in dropped]
-    tags += [t for t in row.areas if t not in tags]
-    if tags != current.tags:
-        changed["tags"] = tags
-    owned = [t for t in current.synced_tags if t not in dropped]
-    owned += [t for t in row.areas if t not in owned and t not in current.tags]
-    if owned != current.synced_tags:
-        changed["synced_tags"] = owned
+    changed.update(tag_changes(current, row.areas))
     for name, value in row.extra.items():
         if getattr(current, name) != value:
             changed[name] = value
+    return changed
+
+
+def tag_changes(current: records.Record, areas: list[str]) -> dict[str, Any]:
+    """``tags`` and ``synced_tags`` when a sync now gives *current* the area tags *areas*: the
+    ones it gave before and no longer gives are taken away, a tag added by hand stays, and a
+    tag the record carried before the sync named it is not the sync's to take away."""
+    changed: dict[str, Any] = {}
+    dropped = {t for t in current.synced_tags if t not in areas}
+    tags = [t for t in current.tags if t not in dropped]
+    tags += [t for t in areas if t not in tags]
+    if tags != current.tags:
+        changed["tags"] = tags
+    owned = [t for t in current.synced_tags if t not in dropped]
+    owned += [t for t in areas if t not in owned and t not in current.tags]
+    if owned != current.synced_tags:
+        changed["synced_tags"] = owned
     return changed
 
 

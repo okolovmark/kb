@@ -7,7 +7,7 @@ import re
 import tomllib
 import typing
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 DEFAULT_TOML = """\
@@ -40,8 +40,9 @@ timeout = 10                             # seconds per RPC call
 [sources.git.default]                    # one table per repo: [sources.git.<name>]
 enabled = false
 path = ""                                # the checkout; empty = the [scopes] path of scope
-scope = ""                               # kb scope the decision records get, one source per scope
-prefix = ""                              # keys <prefix>-ADR-<file number>: KB-ADR-11
+scope = ""                               # kb scope the records get, one source per scope
+prefix = ""                              # docs/adr keyed <prefix>-ADR-<n>: KB-ADR-11; empty = none
+glossary = "CONTEXT.md"                  # one term record per **Term**:; empty = none
 
 [adr.prefixes]                           # scope = "PREFIX": kb add --kind adr issues PREFIX-ADR-<n>
 # my-project = "MYP"
@@ -116,13 +117,15 @@ class OdooSource:
 
 @dataclass(frozen=True)
 class GitSource:
-    """``[sources.git.<name>]``: a checkout whose ``docs/adr`` on the default branch holds the
-    decision records of one scope, and the key prefix they get."""
+    """``[sources.git.<name>]``: a checkout whose default branch holds what one scope reads from
+    it: the decision records of ``docs/adr`` under a key prefix, when it has one, and the domain
+    glossary, a file of the repo (``CONTEXT.md``), when it names one."""
 
     enabled: bool
     path: Path
     scope: str
-    prefix: str
+    prefix: str  # "": no decision records read
+    glossary: str  # the glossary's path in the repository; "": no glossary read
 
 
 @dataclass(frozen=True)
@@ -287,8 +290,9 @@ def git_path(cfg: Config, source: GitSource) -> Path | None:
 
 def _check_decision_records(cfg: Config) -> None:
     """Every enabled git source has a scope (global, personal or a ``[scopes]`` name) of its
-    own, a checkout and a prefix; every ``[adr.prefixes]`` entry names such a scope; and no
-    prefix is given twice, since a prefix is a key space."""
+    own, a checkout, and something to read: a prefix (docs/adr), a glossary or both; every
+    ``[adr.prefixes]`` entry names such a scope; and no prefix is given twice, since a prefix
+    is a key space."""
     known = ("global", "personal", *cfg.scopes)
     owner: dict[str, str] = {}
 
@@ -318,7 +322,17 @@ def _check_decision_records(cfg: Config) -> None:
         bound[source.scope] = name
         if git_path(cfg, source) is None:
             raise ConfigError(f"{key}.path is not set and {source.scope} has no [scopes] path")
-        claim(source.prefix, f"{key}.prefix")
+        if not source.prefix and not source.glossary:
+            raise ConfigError(
+                f"{key} reads nothing: a prefix reads docs/adr, a glossary its glossary file"
+            )
+        if source.prefix:
+            claim(source.prefix, f"{key}.prefix")
+        if source.glossary and not glossary_ok(source.glossary):
+            raise ConfigError(
+                f"{key}.glossary: {source.glossary!r} is not a file of the repository: a "
+                "relative path inside it"
+            )
     for scope, prefix in cfg.adr.prefixes.items():
         key = f"adr.prefixes.{scope}"
         if scope not in known:
@@ -327,6 +341,12 @@ def _check_decision_records(cfg: Config) -> None:
                 f"({', '.join(cfg.scopes) or 'none configured'})"
             )
         claim(prefix, key)
+
+
+def glossary_ok(path: str) -> bool:
+    """A glossary path names a file inside the repository: relative, no ``..``."""
+    pure = PurePosixPath(path)
+    return not pure.is_absolute() and ".." not in pure.parts and pure.name not in ("", ".")
 
 
 def _odoo_sources(raw: Any, template: dict[str, Any], home: Path) -> tuple[Any, bool]:

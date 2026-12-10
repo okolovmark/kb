@@ -312,3 +312,111 @@ def test_adr_refuses_a_bad_prefix_or_an_unknown_scope(
     assert result.exit_code == 2
     assert message in result.output
     assert file.read_text() == HAND_EDITED
+
+
+GLOSSARY_TABLE = (
+    '\n[sources.git.acme-erp]\nenabled = true\nscope = "acme-erp"\nglossary = "CONTEXT.md"\n'
+)
+
+
+def test_glossary_adds_a_git_source_and_is_idempotent(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED)
+    result = run(home, "scope", "glossary", "acme-erp")
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == (
+        f"scope acme-erp reads its glossary from git: CONTEXT.md ({file})"
+    )
+    assert file.read_text() == HAND_EDITED + GLOSSARY_TABLE
+    source = load(path=file, home=home).sources.git["acme-erp"]
+    assert (source.enabled, source.scope, source.prefix, source.glossary) == (
+        True,
+        "acme-erp",
+        "",
+        "CONTEXT.md",
+    )
+    again = run(home, "--json", "scope", "glossary", "acme-erp")
+    assert again.exit_code == 0, again.output
+    assert json.loads(again.output) == {
+        "action": "exists",
+        "name": "acme-erp",
+        "glossary": "CONTEXT.md",
+        "file": str(file),
+    }
+    assert file.read_text() == HAND_EDITED + GLOSSARY_TABLE
+
+
+def test_glossary_keeps_the_prefix_and_path_of_a_source(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    table = (
+        '\n[sources.git.acme-erp]\nenabled = true\npath = "~/projects/acme-erp"\n'
+        'scope = "acme-erp"\nprefix = "ACME"\n'
+    )
+    file.write_text(HAND_EDITED + table)
+    # a source of old, with a prefix only, reads CONTEXT.md already
+    same = run(home, "scope", "glossary", "acme-erp")
+    assert same.exit_code == 0, same.output
+    assert same.output.strip() == "scope acme-erp already reads its glossary from git: CONTEXT.md"
+    assert file.read_text() == HAND_EDITED + table
+    moved = run(home, "scope", "glossary", "acme-erp", "--file", "docs/glossary.md")
+    assert moved.exit_code == 0, moved.output
+    assert moved.output.strip() == (
+        "scope acme-erp now reads its glossary from git: docs/glossary.md"
+    )
+    assert file.read_text() == HAND_EDITED + table + 'glossary = "docs/glossary.md"\n'
+    source = load(path=file, home=home).sources.git["acme-erp"]
+    assert (source.prefix, source.glossary) == ("ACME", "docs/glossary.md")
+
+
+def test_adr_next_to_a_glossary_only_source(env: tuple[Path, Path]) -> None:
+    """A glossary-only table holds no prefix: kb mode takes one beside it, git mode adds one
+    to it."""
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED + GLOSSARY_TABLE)
+    kb_mode = run(home, "scope", "adr", "acme-erp", "ACME")
+    assert kb_mode.exit_code == 0, kb_mode.output
+    assert (
+        file.read_text() == HAND_EDITED + GLOSSARY_TABLE + '\n[adr.prefixes]\nacme-erp = "ACME"\n'
+    )
+    file.write_text(HAND_EDITED + GLOSSARY_TABLE)
+    git_mode = run(home, "--json", "scope", "adr", "acme-erp", "ACME", "--git")
+    assert git_mode.exit_code == 0, git_mode.output
+    assert json.loads(git_mode.output)["action"] == "added"
+    assert file.read_text() == HAND_EDITED + GLOSSARY_TABLE + 'prefix = "ACME"\n'
+    source = load(path=file, home=home).sources.git["acme-erp"]
+    assert (source.prefix, source.glossary) == ("ACME", "CONTEXT.md")
+
+
+@pytest.mark.parametrize(
+    ("args", "code", "message"),
+    [
+        (("shop",), 2, "scope 'shop' is not in [scopes]: kb scope add shop PATH first"),
+        (("acme-erp", "--file", "../CONTEXT.md"), 2, "the file's path inside the repository"),
+        (("acme-erp", "--file", ""), 2, "the file's path inside the repository"),
+    ],
+)
+def test_glossary_refuses_an_unknown_scope_or_a_path_outside(
+    env: tuple[Path, Path], args: tuple[str, ...], code: int, message: str
+) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    file.write_text(HAND_EDITED)
+    result = run(home, "scope", "glossary", *args)
+    assert result.exit_code == code
+    assert message in result.output
+    assert file.read_text() == HAND_EDITED
+
+
+def test_glossary_refuses_a_scope_another_source_reads(env: tuple[Path, Path]) -> None:
+    home, file = env
+    file.parent.mkdir(parents=True)
+    text = HAND_EDITED + '\n[sources.git.erp]\nenabled = true\nscope = "acme-erp"\n'
+    file.write_text(text)
+    refused = run(home, "scope", "glossary", "acme-erp")
+    assert refused.exit_code == EXIT_SCOPE_CONFLICT
+    assert "would not load with it, nothing written" in refused.output
+    assert "one enabled source per scope" in refused.output
+    assert file.read_text() == text

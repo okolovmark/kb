@@ -26,6 +26,8 @@ CANDIDATES = 20
 # would rank it above a closer record and push that one out of the candidates (adr/0009)
 RANKED_FIELDS = ("title", "summary", "body")
 SHOWN = 3
+# the kinds compared with their own kind only
+OWN_FAMILY = ("task", "adr", "term")
 # StandardTokenizer splits on everything that is not a letter or a digit, and so does this
 WORD = re.compile(r"[^\W_]+")
 
@@ -55,14 +57,15 @@ def words(text: str) -> set[str]:
 
 def family(kind: str) -> tuple[str, ...]:
     """The kinds a record of *kind* can duplicate: a task another task, a decision record
-    another decision record, other knowledge other knowledge.
+    another decision record, a glossary term another term, other knowledge other knowledge.
 
     A note on the same subject as a task is its context, not its duplicate; so is a note on
-    the subject of a decision record, which may be a read-only copy nobody appends to.
+    the subject of a decision record, which may be a read-only copy nobody appends to, or on a
+    glossary term, which always is one.
     """
-    if kind in ("task", "adr"):
+    if kind in OWN_FAMILY:
         return (kind,)
-    return tuple(k for k in KNOWLEDGE_KINDS if k != "adr")
+    return tuple(k for k in KNOWLEDGE_KINDS if k not in OWN_FAMILY)
 
 
 class Corpus:
