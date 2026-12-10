@@ -19,8 +19,17 @@ from kb.changes import Change
 # the end of a decision record link the change is reported on: the replaced record of a
 # SUPERSEDES, the amending one of a RELATED
 LINK_OWNERS = {"SUPERSEDES": "b", "RELATED": "a"}
-# written on the record for the sync, never shown as a change of its own
+# written on the record for the sync, never shown as a change of its own; ``archived_at`` set
+# is shown by its own archived event, cleared it is a change (``back from the archive``)
 BOOKKEEPING = frozenset({"synced_tags", "odoo_id", "odoo_write_date", "archived_at"})
+
+
+def _shown(changed: dict[str, Any]) -> list[str]:
+    """The changed fields a ``synced`` event names: all but the bookkeeping, and ``archived_at``
+    when it is cleared, so a record that comes back to its source is no silent write."""
+    return sorted(
+        k for k in changed if k not in BOOKKEEPING or (k == "archived_at" and changed[k] is None)
+    )
 
 
 @dataclass
@@ -303,7 +312,7 @@ def _apply(
 ) -> None:
     """Write one record's changes: a ``synced`` event naming them (and ``archived`` when the
     state archives it), or the bookkeeping alone, or nothing."""
-    shown = sorted(k for k in changed if k not in BOOKKEEPING)
+    shown = _shown(changed)
     if not shown and not links:
         if changed:
             tx.run("MATCH (r:Record {id: $id}) SET r += $props", id=current.id, props=changed)
