@@ -1,40 +1,46 @@
 # The model
 
 Records and their properties, the five kinds of schedule and the urgency each produces, events,
-relationships, sessions, and the commands that work on them. Back to the [README](../README.md).
+relationships, decision records, sessions, and the commands that work on them. Back to the
+[README](../README.md).
 
-Records are addressed by id or slug. Mutating commands print `[id] title (slug)`; `--json` (before
-or after the command name) prints the record instead. Errors are one line, exit 1 (usage errors 2;
-4 when a tag is refused, 5 when `add` finds a duplicate). Every command takes `--help`.
+Records are addressed by id, slug or key (`external_id`: a ticket's `SHOP-1204`, a decision
+record's `SHOP-ADR-42`); a key several records in the view carry is refused, naming them.
+Mutating commands print `[id] title (slug)`; `--json` (before or after the command name) prints
+the record instead. Errors are one line, exit 1 (usage errors 2; 4 when a tag is refused, 5 when
+`add` finds a duplicate). Every command takes `--help`.
 
 ## Records
 
 Every record is `(:Record)` plus one kind label: `Task`, `Note`, `Howto`, `Feedback`, `Reference`,
-`Decision`, `Session`. Properties: `id` (from the Counter), `slug` (unique; derived from the title
-for every kind but Task), `kind`, `scope` (`global`, `personal` or a `[scopes]` name), `title`
+`Decision`, `Adr`, `Session`. Properties: `id` (from the Counter), `slug` (unique; derived from the
+title for every kind but Task), `kind`, `scope` (`global`, `personal` or a `[scopes]` name), `title`
 (120 chars), `summary` (optional one line; `index` prints it in place of the title, `show` under
 it), `body` (markdown), `created_at`, `updated_at`, `pinned` (default true for Feedback),
 `pin_level` (`critical` | `normal` on a pinned record, absent otherwise; a record pinned before the
-levels has none and counts as normal), `tags`, `source` (`manual` | `odoo`), `external_id`,
+levels has none and counts as normal), `tags`, `source` (`manual` | `odoo` | `git`), `external_id`,
 `journal_ref`, `archived_at`, `done_at`, and on synced tasks `stage`, `synced_at`, `origin`
 (`odoo-sync` on records the sync created) and, where the Odoo has them, `brief` (the task as
-Markdown), `estimate` (hours), `open_questions` and `odoo_tags` (the tags the sync gave the
-record, the only ones it takes away again): [configuration.md](configuration.md#odoo-sources).
+Markdown), `estimate` (hours), `open_questions` and `odoo_tags` (the tags the sync gave the record,
+the only ones it takes away again): [configuration.md](configuration.md#odoo-sources). A decision
+record has properties of its own: [Decision records](#decision-records).
 
 `kb add TITLE` creates one, a task unless `--kind` says otherwise, with the scope from `--scope`,
 else the cwd inside a `[scopes]` path, else an error. Its other flags: `--body TEXT|-`,
 `--body-file F`, `--summary S`, `--slug S`, `--pin/--no-pin`, `--critical` (pinned at level
 critical, implies `--pin`; neither applies to a task), `--tag T` (repeatable, from the
 scope's vocabulary, one area required: see [Tags](#tags)), `--link REL:REF` (repeatable), the
-schedule flags below, `--source odoo --external-id X`, `--journal-ref R` and `--distinct` (see
-[Duplicates](#duplicates)).
+schedule flags below, `--source odoo --external-id X`, `--journal-ref R`, `--distinct` (see
+[Duplicates](#duplicates)) and `--draft` (a decision record in draft: see
+[Decision records](#decision-records)).
 
 - `kb append REF TEXT` — body += `**<today>:** TEXT`. An empty or blank TEXT is refused (exit 2).
-- `kb edit REF [--title T] [--summary S] [--body TEXT|-] [--body-file F] [--tag T] [--untag T]` —
-  `--summary ""` clears the summary; `--tag` adds a tag from the vocabulary of the record's scope,
-  `--untag` removes one (never the last area tag of a record that needs one); with no flag it
-  opens `$EDITOR` on the body. An `edited` event, carrying the previous values, is written only
-  when something changed. On a task it resets `skips` and `backlog`.
+- `kb edit REF [--title T] [--summary S] [--body TEXT|-] [--body-file F] [--tag T] [--untag T]
+  [--state S]` — `--summary ""` clears the summary; `--state` moves a decision record kept in kb;
+  `--tag` adds a tag from the vocabulary of the record's scope, `--untag` removes one (never the
+  last area tag of a record that needs one); with no flag it opens `$EDITOR` on the body. An
+  `edited` event, carrying the previous values, is written only when something changed. On a task it
+  resets `skips` and `backlog`.
 - `kb pin REF [--critical | --normal]` — `pinned = true` at that level, normal by default;
   `--normal` demotes a critical record. A task is refused. `kb unpin REF` — `pinned = false`,
   `pin_level` removed. A change writes an `edited` event whose payload names the changed fields
@@ -42,12 +48,14 @@ schedule flags below, `--source odoo --external-id X`, `--journal-ref R` and `--
   `already pinned <level>` / `already unpinned` (`written: false` under `--json`, which also
   carries the `before` state).
 - `kb show REF` — header (`pinned: critical | normal | no`), the summary when set, schedule, `urgency: L<n> <name> — <reason>`,
-  on a synced task `estimate: <h>h  open questions: <n>` (`-` for none), body, the synced task's
+  on a synced task `estimate: <h>h  open questions: <n>` (`-` for none), on a decision record
+  `state: <state>  accepted: <date>  tasks: <keys>`, body, the synced task's
   brief under `brief:`, links, last 10 events. On a session it adds the state line (`session: <id>  opened: …
   open|closed: …`) and groups its `OPENED_IN` / `TOUCHED` neighbours as `created here:` /
   `touched here:`.
 - `kb search QUERY [--scope S] [--kind K] [--all] [--limit N]` — full-text over title, summary,
-  body and a synced task's brief, printing `[id] kind slug title  score`. The query is Lucene syntax; one Lucene cannot
+  body and a synced task's brief, printing `[id] kind slug title  score` (a draft decision
+  record's title ends in `(draft)`). The query is Lucene syntax; one Lucene cannot
   parse (a `/`, an unbalanced quote) is searched again as plain text, with
   `kb search: not valid Lucene syntax, searched as plain text` on stderr (`plain_text: true` under
   `--json`). Archived records only with `--all`.
@@ -95,19 +103,21 @@ records of that type from any area, so a rule about migrations reaches every tas
   types with how many records in the view carry each, and the tags in use outside the vocabulary.
 - `kb tags init [--scope S]` — writes a seed `.kb/tags.toml` at the project's root; an existing
   file is left alone.
-- `kb context REF [--scope S]` — what to read before working on a record: its area tags, its
-  type tags (a `types:` line, only when it has some), then every knowledge record (note,
-  feedback, howto, reference, decision) in the view sharing an area or a type, as
-  `[id] kind title — summary`, most shared areas first, then most shared types, then critical,
-  then pinned, then most recently updated, then the other open tasks in its areas (types pull no
-  tasks). `--json` prints `{id, kind, scope, title, areas, types, knowledge, tasks}`, each
-  knowledge entry with the `areas` and `types` it shares. A record without an area tag is
-  refused (exit 4) with the `kb edit REF --tag AREA` that fixes it.
+- `kb context REF [--scope S]` — what to read before working on a record: its area tags, its type
+  tags (a `types:` line, only when it has some), then every knowledge record (note, feedback, howto,
+  reference, decision, and the live decision records, `adr`, a draft marked `(draft)`) in the view
+  sharing an area or a type, as `[id] kind title — summary`, most shared areas first, then most
+  shared types, then critical, then pinned, then most recently updated, then the other open tasks in
+  its areas (types pull no tasks). `--json` prints `{id, kind, scope, title, areas, types,
+  knowledge, tasks}`, each knowledge entry with its `state` (a decision record's, else null) and the
+  `areas` and `types` it shares. A record without an area tag is refused (exit 4) with the `kb edit
+  REF --tag AREA` that fixes it.
 
 ## Duplicates
 
 Before `kb add` creates a record it searches the view for open records of the same family (a
-task against tasks; knowledge against notes, howtos, feedback, references and decisions): the
+task against tasks; a decision record against decision records; other knowledge against notes,
+howtos, feedback, references and decisions): the
 title and summary, escaped, against the full-text index, the top 20, then a cosine of the two
 records' title and summary words, each word weighted by its rarity among all records. At 0.40 or
 more the add is refused with exit 5:
@@ -142,9 +152,9 @@ howtos in the view,
   appears), and a note of finished work: every task it is linked to closed 14 days ago or more, the
   note unchanged since, no live knowledge record linked to it.
 
-Each proposal carries its records, a reason and the commands. Tasks and sessions never appear;
-a decision is never merged or condensed. The plugin skill `kb-consolidate` puts the proposals in
-front of the user and applies only what they approve.
+Each proposal carries its records, a reason and the commands. Tasks, sessions and decision records
+(`adr`) never appear; a decision is never merged or condensed. The plugin skill `kb-consolidate`
+puts the proposals in front of the user and applies only what they approve.
 
 ## Schedules and urgency
 
@@ -219,8 +229,56 @@ Relationships between records are a closed vocabulary: `RELATED`, `SUPERSEDES`, 
 `OPENED_IN`, `TOUCHED`, `PART_OF`, each with `created_at`. `kb link A TYPE B` and
 `kb unlink A TYPE B` manage them by hand; a type outside the vocabulary is an error. `kb sync odoo`
 draws `PART_OF` (child to parent) and `BLOCKS` (blocker to blocked) between synced tasks, marked
-`origin: odoo-sync`, and removes only edges it marked. The reasoning
+`origin: odoo-sync`, and removes only edges it marked; it and `kb sync git` (`origin: git-sync`)
+draw `SUPERSEDES` and `RELATED` between decision records the same way. The reasoning
 is in [adr/0005-records-events-and-links-in-the-graph.md](adr/0005-records-events-and-links-in-the-graph.md).
+
+## Decision records
+
+A decision record is a record of kind `adr` (label `Adr`), beside `decision`, which holds the
+decisions below the bar of a record. A project keeps its decision records in one of three
+places, and kb holds a copy of every one, so they are read the same way: `kb search --kind adr`,
+`kb context`, `kb show <key>`. Reasoning: [adr/0011](adr/0011-kb-holds-every-decision-record.md).
+
+| Mode | Where the record is written | `source` | How it reaches kb |
+| --- | --- | --- | --- |
+| odoo | `project.decision.record` in the project's Odoo | `odoo` | `kb sync odoo`, with the tasks |
+| git | `docs/adr/<n>-<slug>.md` on the repository's default branch | `git` | `kb sync git` |
+| kb | kb alone | `manual` | `kb add --kind adr` |
+
+Its own properties: `external_id`, the key `<prefix>-ADR-<n>` (the title is `<key> <title>`),
+`state`, `accepted_on` (the day it was accepted), `task_keys` (the keys of its tasks),
+`synced_tags` (the area tags a sync gave it, the only ones it takes away again), and on an Odoo
+copy `odoo_id` and `odoo_write_date` (what the sync matches it by and reads its body again on).
+A replacement `SUPERSEDES` what it replaces; an amendment is `RELATED` to what it amends.
+
+| State | In kb |
+| --- | --- |
+| `draft` | live, `(draft)` after its title in search, context, show and every `[id] title` line |
+| `accepted` | live |
+| `superseded` | archived, `SUPERSEDES` from its replacement |
+| `retired` | archived |
+
+An archived record is found with `kb search --all` and left out of `kb context`. A synced record
+(odoo, git) is a read-only copy: the sync writes its title, body, state and archive, and `edit`
+of its title, body or state, `append`, `archive`, `supersede` and `merge` refuse it, naming
+where it is changed. Its tags and summary are kb's: `edit --tag` and `--summary` work, and a tag
+added by hand stays. A record gone from its source is archived (`gone from Odoo`,
+`gone from origin/main`). An unchanged record is not written at all. What each sync reads:
+[configuration.md](configuration.md#odoo-sources) and
+[configuration.md](configuration.md#git-sources).
+
+In kb mode kb issues the key, from the scope's prefix in `[adr.prefixes]`
+([configuration.md](configuration.md#decision-records)):
+
+- `kb add TITLE --kind adr --tag AREA [--draft]` — `<prefix>-ADR-<n> TITLE`, `n` one above the
+  highest number a record with that prefix carries or the prefix ever issued. Accepted, with
+  `accepted_on` today; `--draft` makes a draft. A scope without a prefix is refused (exit 1),
+  naming the setting.
+- `kb edit REF --state S` — `draft`, `accepted` (dates `accepted_on` the first time), `retired`
+  (archived), or `superseded`, refused until a record supersedes it: `kb supersede OLD NEW`
+  draws the edge, archives OLD and makes it superseded. Back to draft or accepted, an archived
+  record is live again. `--title` keeps the key at the head of the title.
 
 ## Scopes and the view
 

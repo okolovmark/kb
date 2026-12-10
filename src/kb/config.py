@@ -37,6 +37,15 @@ project_id = 0                           # 0 = every project
 scope = ""                               # kb scope the synced tasks get, one source per scope
 timeout = 10                             # seconds per RPC call
 
+[sources.git.default]                    # one table per repo: [sources.git.<name>]
+enabled = false
+path = ""                                # the checkout; empty = the [scopes] path of scope
+scope = ""                               # kb scope the decision records get, one source per scope
+prefix = ""                              # keys <prefix>-ADR-<file number>: KB-ADR-11
+
+[adr.prefixes]                           # scope = "PREFIX": kb add --kind adr issues PREFIX-ADR-<n>
+# my-project = "MYP"
+
 [calendar]
 country = "PH"
 extra_days_off = []                      # "YYYY-MM-DD"
@@ -62,6 +71,8 @@ dir = "~/kb-backups"
 
 # the name the flat [sources.odoo] table of the configs before named sources loads as
 LEGACY_SOURCE = "default"
+# a decision record key prefix: upper case letters and digits, a letter first (KIO, NXA, KB)
+PREFIX_RE = re.compile(r"[A-Z][A-Z0-9]*")
 
 
 class ConfigError(Exception):
@@ -104,14 +115,37 @@ class OdooSource:
 
 
 @dataclass(frozen=True)
+class GitSource:
+    """``[sources.git.<name>]``: a checkout whose ``docs/adr`` on the default branch holds the
+    decision records of one scope, and the key prefix they get."""
+
+    enabled: bool
+    path: Path
+    scope: str
+    prefix: str
+
+
+@dataclass(frozen=True)
 class Sources:
-    """``[sources]``: the Odoo sources by name, in file order."""
+    """``[sources]``: the Odoo and the git sources by name, in file order."""
 
     odoo: dict[str, OdooSource]
+    git: dict[str, GitSource]
 
     def enabled_odoo(self) -> dict[str, OdooSource]:
         """The enabled Odoo sources by name."""
         return {name: source for name, source in self.odoo.items() if source.enabled}
+
+    def enabled_git(self) -> dict[str, GitSource]:
+        """The enabled git sources by name."""
+        return {name: source for name, source in self.git.items() if source.enabled}
+
+
+@dataclass(frozen=True)
+class Adr:
+    """``[adr]``: the key prefix of each scope whose decision records are written in kb."""
+
+    prefixes: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -173,6 +207,7 @@ class Config:
     escalation: Escalation
     index: Index
     backup: Backup
+    adr: Adr
 
 
 def config_path(home: Path) -> Path:
@@ -205,6 +240,7 @@ def load(path: Path | None = None, home: Path | None = None) -> Config:
     path = path or config_path(home)
     data = tomllib.loads(DEFAULT_TOML)
     template = data["sources"]["odoo"][LEGACY_SOURCE]
+    git_template = data["sources"]["git"][LEGACY_SOURCE]
     if path.exists():
         try:
             user = tomllib.loads(path.read_text())
@@ -212,15 +248,85 @@ def load(path: Path | None = None, home: Path | None = None) -> Config:
             raise ConfigError(f"{path}: {exc}") from exc
         data = _merge(data, user)
         mine = user.get("sources")
-        if isinstance(mine, dict) and "odoo" in mine:
-            data["sources"]["odoo"] = mine["odoo"]
+        for kind in ("odoo", "git"):
+            if isinstance(mine, dict) and kind in mine:
+                data["sources"][kind] = mine[kind]
     legacy = False
     sources = data.get("sources")
     if isinstance(sources, dict) and "odoo" in sources:
         sources["odoo"], legacy = _odoo_sources(sources["odoo"], template, home)
+    if isinstance(sources, dict) and isinstance(sources.get("git"), dict):
+        sources["git"] = _git_sources(sources["git"], git_template, home)
     cfg = _build(Config, data, home, "")
     _check_odoo_scopes(cfg, legacy=legacy)
+    _check_decision_records(cfg)
     return cfg
+
+
+def _git_sources(raw: dict[str, Any], template: dict[str, Any], home: Path) -> dict[str, Any]:
+    """``[sources.git.<name>]`` as ``{name: GitSource}``, each source taking the keys it leaves
+    out from the default one."""
+    flat = [key for key, value in raw.items() if not isinstance(value, dict)]
+    if flat:
+        raise ConfigError(
+            f"sources.git: the key {flat[0]!r} belongs in a [sources.git.<name>] table"
+        )
+    return {
+        name: _build(GitSource, _merge(template, table), home, f"sources.git.{name}.")
+        for name, table in raw.items()
+    }
+
+
+def git_path(cfg: Config, source: GitSource) -> Path | None:
+    """The checkout a git source reads: its ``path``, else the ``[scopes]`` path of its scope;
+    None when it has neither (a source bound to global or personal names its path)."""
+    if source.path != Path():  # path = "" loads as Path("")
+        return source.path
+    return cfg.scopes.get(source.scope)
+
+
+def _check_decision_records(cfg: Config) -> None:
+    """Every enabled git source has a scope (global, personal or a ``[scopes]`` name) of its
+    own, a checkout and a prefix; every ``[adr.prefixes]`` entry names such a scope; and no
+    prefix is given twice, since a prefix is a key space."""
+    known = ("global", "personal", *cfg.scopes)
+    owner: dict[str, str] = {}
+
+    def claim(prefix: str, key: str) -> None:
+        if not PREFIX_RE.fullmatch(prefix):
+            raise ConfigError(
+                f"{key}: {prefix!r} is not a key prefix: upper case letters and digits, "
+                "a letter first"
+            )
+        if prefix in owner:
+            raise ConfigError(f"{key}: the prefix {prefix!r} is already {owner[prefix]}'s")
+        owner[prefix] = key
+
+    bound: dict[str, str] = {}
+    for name, source in cfg.sources.enabled_git().items():
+        key = f"sources.git.{name}"
+        if source.scope not in known:
+            raise ConfigError(
+                f"{key}.scope: {source.scope!r} is not global, personal or a [scopes] name "
+                f"({', '.join(cfg.scopes) or 'none configured'})"
+            )
+        if source.scope in bound:
+            raise ConfigError(
+                f"{key}.scope: {source.scope!r} is already the scope of sources.git."
+                f"{bound[source.scope]}; one enabled source per scope"
+            )
+        bound[source.scope] = name
+        if git_path(cfg, source) is None:
+            raise ConfigError(f"{key}.path is not set and {source.scope} has no [scopes] path")
+        claim(source.prefix, f"{key}.prefix")
+    for scope, prefix in cfg.adr.prefixes.items():
+        key = f"adr.prefixes.{scope}"
+        if scope not in known:
+            raise ConfigError(
+                f"{key}: {scope!r} is not global, personal or a [scopes] name "
+                f"({', '.join(cfg.scopes) or 'none configured'})"
+            )
+        claim(prefix, key)
 
 
 def _odoo_sources(raw: Any, template: dict[str, Any], home: Path) -> tuple[Any, bool]:

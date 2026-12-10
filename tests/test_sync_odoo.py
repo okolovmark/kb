@@ -39,8 +39,12 @@ class FakeOdoo:
     calls: list[dict[str, Any]] = field(default_factory=list)
     url: str = ""
     users: dict[str, int] = field(default_factory=lambda: {"dev": 42})
-    missing: set[str] = field(default_factory=set)  # task fields this Odoo does not have
+    # task fields this Odoo does not have; by default project.decision.record is not installed
+    missing: set[str] = field(default_factory=lambda: {sync_odoo.DECISIONS_MARKER})
     questions: list[dict[str, Any]] = field(default_factory=list)  # project.task.question rows
+    # project.decision.record rows (with project_id and body_markdown), where it is installed
+    decisions: list[dict[str, Any]] = field(default_factory=list)
+    task_keys: dict[int, str] = field(default_factory=dict)  # tasks the user may read, by id
 
 
 def fake_server(state: FakeOdoo) -> Iterator[FakeOdoo]:
@@ -80,6 +84,8 @@ def fake_server(state: FakeOdoo) -> Iterator[FakeOdoo]:
                         for n, q in enumerate(state.questions, 1)
                         if q["task_id"] in ids and q["state"] == "open"
                     ]
+                elif model == sync_odoo.DECISION_MODEL or "context" in kwargs:
+                    result = decision_rows(state, model, method, args, kwargs)
                 elif lacking := [f for f in kwargs["fields"] if f in state.missing]:
                     message = f"Invalid field {lacking[0]!r} on model 'project.task'"
                     error = {"message": "Odoo Server Error", "data": {"message": message}}
@@ -115,6 +121,43 @@ def fake_server(state: FakeOdoo) -> Iterator[FakeOdoo]:
     finally:
         server.shutdown()
         server.server_close()
+
+
+DECISION_DEFAULTS: dict[str, Any] = {
+    "task_ids": [],
+    "amends_ids": [],
+    "superseded_by_id": False,
+    "date_accepted": False,
+    "module_names": False,
+}
+
+
+def decision_rows(
+    state: FakeOdoo, model: str, method: str, args: list[Any], kwargs: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """project.decision.record: the small fields of every record of the project, or the body
+    of some by id; project.task with a context: the keys of the tasks the user may read."""
+    assert sync_odoo.DECISIONS_MARKER not in state.missing
+    if model == "project.task":
+        assert method == "search_read"
+        assert kwargs == {"fields": ["key"], "context": {"active_test": False}}
+        ((_f, _op, ids),) = args[0]
+        return [{"id": i, "key": key} for i, key in state.task_keys.items() if i in ids]
+    if method == "search_read":
+        assert kwargs == {"fields": sync_odoo.DECISION_FIELDS}
+        (domain,) = args
+        wanted = [d for d in state.decisions if all(d[f] == v for f, _op, v in domain)]
+        return [
+            {"id": d["id"], **{k: d.get(k, DECISION_DEFAULTS.get(k)) for k in kwargs["fields"]}}
+            for d in wanted
+        ]
+    assert method == "read" and kwargs == {"fields": sync_odoo.DECISION_BODY}
+    (ids,) = args
+    return [
+        {"id": d["id"], "body_markdown": d.get("body_markdown", False)}
+        for d in state.decisions
+        if d["id"] in ids
+    ]
 
 
 TASKS = [
@@ -725,7 +768,8 @@ def test_untracked_list_is_capped_and_printed_only_when_it_changes(kb_env, odoo:
 
 
 def test_odoo_without_project_key_files_tasks_under_their_id(kb_env, odoo: FakeOdoo) -> None:
-    odoo.missing = {"key"}  # asking a keyless Odoo for "key" fails the whole search_read
+    # asking a keyless Odoo for "key" fails the whole search_read
+    odoo.missing = {"key", sync_odoo.DECISIONS_MARKER}
     configure(kb_env, odoo.url)
     result = CliRunner().invoke(main, ["sync", "odoo"])
     assert result.exit_code == 0, result.output
@@ -1099,7 +1143,9 @@ def test_a_dry_run_names_new_records_by_key_never_by_id(kb_env, odoo: FakeOdoo) 
 def warehouse() -> Iterator[FakeOdoo]:
     """A second Odoo, without project_key: its tasks are filed under the same numeric ids as
     the first one's (101, 102, 103), one of them (103) under the very external_id."""
-    yield from fake_server(FakeOdoo(tasks=[dict(t) for t in TASKS], missing={"key"}))
+    yield from fake_server(
+        FakeOdoo(tasks=[dict(t) for t in TASKS], missing={"key", sync_odoo.DECISIONS_MARKER})
+    )
 
 
 def two_sources(kb_env, work: str, wh: str, *, wh_enabled: bool = True) -> Path:
@@ -1171,7 +1217,7 @@ def test_colliding_odoo_ids_of_two_servers_stay_apart(
     kb_env, odoo: FakeOdoo, warehouse: FakeOdoo
 ) -> None:
     """Both servers have a task 101 (and a keyless 103): each source keeps its own records."""
-    odoo.missing = {"key"}
+    odoo.missing = {"key", sync_odoo.DECISIONS_MARKER}
     two_sources(kb_env, odoo.url, warehouse.url)
     runner = CliRunner()
     result = runner.invoke(main, ["sync", "odoo", "--all"])
@@ -1337,3 +1383,289 @@ def test_a_flat_odoo_table_syncs_as_before_and_takes_its_status_over(
     assert (meta(kb_env, "default")["ok"], meta(kb_env, "default")["count"]) == (True, 3)
     assert sorted(odoo_tasks(kb_env, "proj")) == ["103", "KIO-1700", "KIO-1701"]
     assert "Odoo" not in runner.invoke(main, ["today"]).output
+
+
+# --- decision records (project.decision.record) -------------------------------------------
+
+DECISIONS = [
+    {
+        "id": 1,
+        "key": "SHOP-ADR-1",
+        "name": "Draft idea",
+        "project_id": 5,
+        "state": "draft",
+        "module_names": "demo, sale",
+        "body_markdown": "A proposal nobody accepted yet.",
+        "write_date": "2026-09-10 08:00:00",
+    },
+    {
+        "id": 2,
+        "key": "SHOP-ADR-2",
+        "name": "Accepted rule",
+        "project_id": 5,
+        "state": "accepted",
+        "date_accepted": "2026-09-01",
+        "module_names": "demo",
+        "task_ids": [101, 555],
+        "body_markdown": "We do it this way.",
+        "write_date": "2026-09-11 08:00:00",
+    },
+    {
+        "id": 3,
+        "key": "SHOP-ADR-3",
+        "name": "Old way",
+        "project_id": 5,
+        "state": "superseded",
+        "superseded_by_id": [4, "SHOP-ADR-4 New way"],
+        "body_markdown": "The old way.",
+        "write_date": "2026-09-02 08:00:00",
+    },
+    {
+        "id": 4,
+        "key": "SHOP-ADR-4",
+        "name": "New way",
+        "project_id": 5,
+        "state": "accepted",
+        "amends_ids": [2],
+        "body_markdown": "The new way.",
+        "write_date": "2026-09-03 08:00:00",
+    },
+    {
+        "id": 5,
+        "key": "SHOP-ADR-5",
+        "name": "Dropped rule",
+        "project_id": 5,
+        "state": "retired",
+        "body_markdown": "Nobody follows it any more.",
+        "write_date": "2026-09-04 08:00:00",
+    },
+    {
+        "id": 6,
+        "key": "OTHER-ADR-1",
+        "name": "Another project's decision",
+        "project_id": 9,
+        "state": "accepted",
+        "write_date": "2026-09-05 08:00:00",
+    },
+]
+
+
+@pytest.fixture
+def odoo_adr() -> Iterator[FakeOdoo]:
+    """An Odoo with project.decision.record installed: its tasks have decision_record_ids."""
+    yield from fake_server(
+        FakeOdoo(
+            tasks=[dict(t) for t in TASKS],
+            missing=set(),
+            decisions=[dict(d) for d in DECISIONS],
+            task_keys={101: "KIO-1700"},  # 555: a task the user may not read
+        )
+    )
+
+
+def decisions(kb_env) -> dict[str, dict[str, Any]]:
+    """The decision records by key, with their events' kinds and notes."""
+    rows, _, _ = kb_env.driver.execute_query(
+        "MATCH (r:Record:Adr) OPTIONAL MATCH (e:Event)-[:ON]->(r) WITH r, e ORDER BY e.at, e.seq "
+        "RETURN r, collect(e.kind) AS kinds, collect(e.note) AS notes",
+        database_="neo4j",
+    )
+    return {
+        r["r"]["external_id"]: {**dict(r["r"]), "kinds": r["kinds"], "notes": r["notes"]}
+        for r in rows
+    }
+
+
+def edges(kb_env, rel: str) -> set[tuple[str, str, str | None]]:
+    rows, _, _ = kb_env.driver.execute_query(
+        f"MATCH (a:Record:Adr)-[l:{rel}]->(b:Record:Adr) "
+        "RETURN a.external_id AS a, b.external_id AS b, l.origin AS origin",
+        database_="neo4j",
+    )
+    return {(r["a"], r["b"], r["origin"]) for r in rows}
+
+
+def decision_calls(odoo: FakeOdoo) -> list[tuple[str, str]]:
+    return [
+        (c["args"][3], c["args"][4])
+        for c in odoo.calls
+        if c["method"] == "execute_kw" and c["args"][3] == sync_odoo.DECISION_MODEL
+    ]
+
+
+def test_a_draft_is_synced_marked_draft_and_shown_in_search_and_context(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    """a Draft arrives as a live record marked draft; search and context show it
+    with the mark."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    result = runner.invoke(main, ["sync", "odoo"])
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "odoo: 3 open tasks, 3 new, 0 updated, 0 closed",
+        "odoo: 5 decision records, 5 new, 0 updated, 0 archived",
+    ]
+    draft = decisions(kb_env)["SHOP-ADR-1"]
+    assert (draft["kind"], draft["source"], draft["scope"]) == ("adr", "odoo", "proj")
+    assert draft["state"] == "draft" and draft.get("archived_at") is None
+    assert draft["title"] == "SHOP-ADR-1 Draft idea"
+    assert draft["body"] == "A proposal nobody accepted yet."
+    assert draft["tags"] == ["demo"]  # sale is no area of proj
+    found = runner.invoke(main, ["search", "proposal", "--kind", "adr"]).output
+    assert f"[{draft['id']}] adr shop_adr_1_draft_idea SHOP-ADR-1 Draft idea (draft)" in found
+    note = kb_json(runner, "add", "How we test the demo", "--kind", "note", "--tag", "demo")
+    context = runner.invoke(main, ["context", str(note["id"])]).output
+    assert f"[{draft['id']}] adr SHOP-ADR-1 Draft idea (draft)" in context
+    rule = decisions(kb_env)["SHOP-ADR-2"]
+    assert f"[{rule['id']}] adr SHOP-ADR-2 Accepted rule" in context
+    states = {
+        k["title"]: k["state"] for k in kb_json(runner, "context", str(note["id"]))["knowledge"]
+    }
+    assert states == {"SHOP-ADR-1 Draft idea": "draft", "SHOP-ADR-2 Accepted rule": "accepted"}
+    shown = runner.invoke(main, ["show", "SHOP-ADR-1"]).output.splitlines()
+    assert shown[0] == f"[{draft['id']}] SHOP-ADR-1 Draft idea (draft)"
+    assert shown[2] == "state: draft  accepted: -  tasks: -"
+
+
+def test_an_accepted_record_is_live_whoever_wrote_it_and_follows_odoo(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    """every record of the project is read, not only the user's; a body
+    change is updated; a second sync writes nothing; the sync never writes to Odoo."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    search = next(
+        c
+        for c in odoo_adr.calls
+        if c["method"] == "execute_kw"
+        and c["args"][3:5] == [sync_odoo.DECISION_MODEL, "search_read"]
+    )
+    # the project's records whoever wrote them: no user in the domain, another project's left out
+    assert search["args"][5] == [[["project_id", "=", 5]]]
+    rule = decisions(kb_env)["SHOP-ADR-2"]
+    assert rule["state"] == "accepted" and rule.get("archived_at") is None
+    assert str(rule["accepted_on"]) == "2026-09-01"
+    assert rule["task_keys"] == ["KIO-1700", "555"]  # a task the user may not read: its id
+    assert rule["odoo_id"] == "2" and rule["odoo_write_date"] == "2026-09-11 08:00:00"
+    assert "OTHER-ADR-1" not in decisions(kb_env)
+    assert runner.invoke(main, ["show", "SHOP-ADR-2"]).output.splitlines()[2] == (
+        "state: accepted  accepted: 2026-09-01  tasks: KIO-1700, 555"
+    )
+
+    odoo_adr.calls.clear()
+    odoo_adr.decisions[1].update(
+        body_markdown="We do it another way.", write_date="2026-09-14 02:00:00"
+    )
+    second = runner.invoke(main, ["sync", "odoo"])
+    assert second.output.splitlines()[1] == "odoo: 5 decision records, 0 new, 1 updated, 0 archived"
+    read = next(c for c in odoo_adr.calls if c["args"][3:5] == [sync_odoo.DECISION_MODEL, "read"])
+    assert read["args"][5] == [[2]]  # only the record whose write_date moved
+    rule = decisions(kb_env)["SHOP-ADR-2"]
+    assert rule["body"] == "We do it another way."
+    assert rule["kinds"] == ["created", "synced"]
+    log = kb_json(runner, "log", "SHOP-ADR-2")["events"][0]
+    assert log["payload"] == {"changed": ["body"]}
+
+    odoo_adr.calls.clear()
+    before = decisions(kb_env)
+    third = runner.invoke(main, ["sync", "odoo"])
+    assert third.output.splitlines()[1] == "odoo: 5 decision records, 0 new, 0 updated, 0 archived"
+    assert decision_calls(odoo_adr) == [(sync_odoo.DECISION_MODEL, "search_read")]  # no bodies
+    assert decisions(kb_env) == before  # not a property, not an event: nothing written
+
+    # every call the syncs made reads: login, fields_get, search_read, read
+    methods = {c["args"][4] for c in odoo_adr.calls if c["method"] == "execute_kw"}
+    assert methods <= {"fields_get", "search_read", "read"}
+
+
+def test_superseded_is_archived_under_its_replacement_and_retired_is_archived(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    """Superseded archived with SUPERSEDES from its replacement, Retired
+    archived; an amendment is RELATED; a later supersede in Odoo archives the record then."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    found = decisions(kb_env)
+    old, retired = found["SHOP-ADR-3"], found["SHOP-ADR-5"]
+    assert old["state"] == "superseded" and old["archived_at"] is not None
+    assert old["kinds"] == ["created", "archived"] and old["notes"] == ["superseded in Odoo"]
+    assert retired["state"] == "retired" and retired["archived_at"] is not None
+    assert retired["notes"] == ["retired in Odoo"]
+    assert edges(kb_env, "SUPERSEDES") == {("SHOP-ADR-4", "SHOP-ADR-3", "odoo-sync")}
+    assert edges(kb_env, "RELATED") == {("SHOP-ADR-4", "SHOP-ADR-2", "odoo-sync")}
+    assert "Old way" not in runner.invoke(main, ["search", "way", "--kind", "adr"]).output
+    assert "Old way" in runner.invoke(main, ["search", "way", "--kind", "adr", "--all"]).output
+
+    # SHOP-ADR-6 replaces SHOP-ADR-2; the draft is deleted (only a draft may be)
+    odoo_adr.decisions[1].update(
+        state="superseded", superseded_by_id=[7, "SHOP-ADR-6"], write_date="2026-09-14 03:00:00"
+    )
+    odoo_adr.decisions.append(
+        {
+            "id": 7,
+            "key": "SHOP-ADR-6",
+            "name": "Newer rule",
+            "project_id": 5,
+            "state": "accepted",
+            "body_markdown": "Newer.",
+            "write_date": "2026-09-14 03:00:00",
+        }
+    )
+    del odoo_adr.decisions[0]
+    second = runner.invoke(main, ["sync", "odoo", "--dry-run"])
+    assert second.exit_code == 0, second.output
+    rule, draft = found["SHOP-ADR-2"], found["SHOP-ADR-1"]
+    assert second.output.splitlines() == [
+        "dry run: nothing written",
+        "odoo: 3 open tasks, 0 new, 0 updated, 0 closed",
+        "odoo: 5 decision records, 1 new, 0 updated, 2 archived",
+        "new SHOP-ADR-6 Newer rule: state accepted",
+        f"[{rule['id']}] SHOP-ADR-2: state accepted -> superseded; +SUPERSEDES <- [new SHOP-ADR-6]",
+        f"[{draft['id']}] SHOP-ADR-1: gone from Odoo",
+    ]
+    assert decisions(kb_env)["SHOP-ADR-2"]["state"] == "accepted"  # rolled back
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    found = decisions(kb_env)
+    assert found["SHOP-ADR-2"]["state"] == "superseded"
+    assert found["SHOP-ADR-2"]["archived_at"] is not None
+    assert found["SHOP-ADR-2"]["notes"][-1] == "superseded in Odoo"
+    assert found["SHOP-ADR-1"]["archived_at"] is not None
+    assert found["SHOP-ADR-1"]["notes"][-1] == "gone from Odoo"
+    assert ("SHOP-ADR-6", "SHOP-ADR-2", "odoo-sync") in edges(kb_env, "SUPERSEDES")
+
+
+def test_an_odoo_without_decision_records_syncs_tasks_as_before(kb_env, odoo: FakeOdoo) -> None:
+    """an Odoo without project.decision.record is skipped silently: the tasks
+    line alone, no call to the model, no decisions in the JSON, exit 0."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    result = runner.invoke(main, ["sync", "odoo"])
+    assert result.exit_code == 0 and result.stderr == ""
+    assert result.output.strip() == "odoo: 3 open tasks, 3 new, 0 updated, 0 closed"
+    assert decision_calls(odoo) == []
+    assert "decisions" not in kb_json(runner, "sync", "odoo")
+    assert decisions(kb_env) == {}
+
+
+def test_a_synced_decision_record_is_a_read_only_copy(kb_env, odoo_adr: FakeOdoo) -> None:
+    """Its title, body and state are Odoo's: kb refuses to write them, tags stay kb's."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    for args in (
+        ["edit", "SHOP-ADR-2", "--body", "mine"],
+        ["edit", "SHOP-ADR-2", "--state", "retired"],
+        ["edit", "SHOP-ADR-2"],  # $EDITOR on the body
+        ["append", "SHOP-ADR-2", "a finding"],
+        ["archive", "SHOP-ADR-2", "--reason", "old"],
+    ):
+        refused = runner.invoke(main, args)
+        assert refused.exit_code == 1, args
+        assert "is a read-only copy" in refused.output and "in Odoo" in refused.output
+    tagged = runner.invoke(main, ["edit", "SHOP-ADR-2", "--tag", "tooling"])
+    assert tagged.exit_code == 0, tagged.output
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    assert decisions(kb_env)["SHOP-ADR-2"]["tags"] == ["demo", "tooling"]  # a hand tag stays

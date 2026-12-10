@@ -4,7 +4,7 @@ Building, testing and changing kb, and where the code lives. Back to the [README
 
 ```sh
 nix develop                           # Python 3.14 venv: kb editable from src/, pytest, ruff, uv; neo4j on PATH; KB_NEO4J_PACKAGE set
-pytest                                # 344 tests; one throwaway Neo4j per run from KB_NEO4J_PACKAGE (auth off, tx-log preallocation off), ~45 s
+pytest                                # 373 tests; one throwaway Neo4j per run from KB_NEO4J_PACKAGE (auth off, tx-log preallocation off), ~45 s
 ruff check . && ruff format --check .
 claude plugin test claude-plugin      # the Claude Code plugin; claude plugin validate claude-plugin checks its manifest and hooks
 uv lock                               # after editing dependencies; uv.lock is what the flake builds (UV_NO_SYNC=1 in the shell)
@@ -19,9 +19,12 @@ The command tests share one Neo4j: the `kb_env` fixture deletes every Record, Ev
 resets the Counter to 264 and points the CLI at a config with scope `proj` and `KB_TODAY=2026-09-14`
 before each test; the scope's `.kb/tags.toml` defines the area `demo`, and the test helpers give an
 `add` without `--tag` the built-in area `tooling` (`conftest.with_area`), so only the tag tests
-meet the refusal. The fixtures under `tests/fixtures/` are scrubbed copies of a real memory
-directory; [tests/fixtures/README.md](tests/fixtures/README.md) says which shape each one exists for
-and why live files must not be copied back in.
+meet the refusal. The fake Odoo of `test_sync_odoo.py` has no `project.decision.record` unless a
+test installs it (the `odoo_adr` fixture), so every older sync test is also the case of an Odoo
+without decision records; the git tests of `test_adr.py` push to a bare `origin` in the test's
+temporary directory and clone it into the `proj` checkout. The fixtures under `tests/fixtures/`
+are scrubbed copies of a real memory directory; [tests/fixtures/README.md](tests/fixtures/README.md)
+says which shape each one exists for and why live files must not be copied back in.
 
 ## Layout
 
@@ -33,6 +36,8 @@ src/kb/            cli.py (click group, every command), setup.py (kb-setup), con
                    runner.py (subprocess seam), records.py (records, events, links, task bookkeeping),
                    similar.py (duplicate check), tags.py (vocabulary), consolidate.py (proposals),
                    urgency.py (levels, pure), calendar.py (working days, today), sync_odoo.py,
+                   sync_git.py (docs/adr at the default branch), adr.py (decision records: keys,
+                   the upsert both syncs share), changes.py (a sync's change lines),
                    migrate.py (state.md), migrate_nodes.py (memory nodes),
                    migrate_journal.py (journal days)
 tests/             pytest; conftest starts the throwaway Neo4j; fixtures/state_sample.md,

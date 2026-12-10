@@ -5,7 +5,7 @@ import pytest
 from click.testing import CliRunner
 
 from kb.cli import main
-from kb.config import ConfigError, dump_toml, load, render_default
+from kb.config import ConfigError, dump_toml, git_path, load, render_default
 
 
 def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
@@ -45,6 +45,10 @@ def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
     )
     assert cfg.escalation.window.skips_to_backlog == 2
     assert cfg.backup.dir == tmp_path / "kb-backups"
+    assert list(cfg.sources.git) == ["default"]
+    assert cfg.sources.git["default"].enabled is False
+    assert cfg.sources.enabled_git() == {}
+    assert cfg.adr.prefixes == {}
 
 
 def test_render_default_parses_and_equals_defaults(tmp_path: Path) -> None:
@@ -160,6 +164,82 @@ def test_two_enabled_odoo_sources_cannot_share_a_scope(tmp_path: Path) -> None:
     # a disabled source may keep a scope an enabled one has
     file.write_text(scopes + two.format(b="proj").replace("enabled = true", "enabled = false", 1))
     assert list(load(path=file, home=tmp_path).sources.enabled_odoo()) == ["b"]
+
+
+def test_a_git_source_reads_its_scope_s_checkout_under_a_prefix_of_its_own(
+    tmp_path: Path,
+) -> None:
+    file = tmp_path / "config.toml"
+    scopes = '[scopes]\nproj = "/srv/proj"\nshop = "/srv/shop"\n'
+    file.write_text(scopes + '[sources.git.kb]\nenabled = true\nscope = "proj"\nprefix = "KB"\n')
+    cfg = load(path=file, home=tmp_path)
+    source = cfg.sources.git["kb"]
+    assert (source.scope, source.prefix) == ("proj", "KB")
+    assert git_path(cfg, source) == Path("/srv/proj")  # no path: the scope's
+    file.write_text(
+        scopes + '[sources.git.kb]\nenabled = true\nscope = "global"\nprefix = "KB"\n'
+        'path = "~/src/kb"\n'
+    )
+    cfg = load(path=file, home=tmp_path)
+    assert git_path(cfg, cfg.sources.git["kb"]) == tmp_path / "src" / "kb"
+    again = tmp_path / "again.toml"
+    again.write_text(dump_toml(cfg))
+    assert load(path=again, home=tmp_path) == cfg
+
+
+@pytest.mark.parametrize(
+    ("tables", "message"),
+    [
+        (
+            '[sources.git.kb]\nenabled = true\nscope = "gone"\nprefix = "KB"\n',
+            r"^sources\.git\.kb\.scope: 'gone' is not global, personal or a \[scopes\] name",
+        ),
+        (
+            '[sources.git.kb]\nenabled = true\nscope = "global"\nprefix = "KB"\n',
+            r"^sources\.git\.kb\.path is not set and global has no \[scopes\] path",
+        ),
+        (
+            '[sources.git.kb]\nenabled = true\nscope = "proj"\nprefix = "kb"\n',
+            r"^sources\.git\.kb\.prefix: 'kb' is not a key prefix",
+        ),
+        (
+            '[sources.git.kb]\nenabled = true\nscope = "proj"\n',
+            r"^sources\.git\.kb\.prefix: '' is not a key prefix",
+        ),
+        (
+            '[sources.git.a]\nenabled = true\nscope = "proj"\nprefix = "A"\n'
+            '[sources.git.b]\nenabled = true\nscope = "proj"\nprefix = "B"\n',
+            r"^sources\.git\.b\.scope: 'proj' is already the scope of sources\.git\.a",
+        ),
+        (
+            '[sources.git.kb]\nenabled = true\nscope = "proj"\nprefix = "KB"\n'
+            '[adr.prefixes]\npersonal = "KB"\n',
+            r"^adr\.prefixes\.personal: the prefix 'KB' is already sources\.git\.kb\.prefix's",
+        ),
+        ('[adr.prefixes]\ngone = "GN"\n', r"^adr\.prefixes\.gone: 'gone' is not global"),
+        ('[adr.prefixes]\nproj = "P-1"\n', r"^adr\.prefixes\.proj: 'P-1' is not a key prefix"),
+        ("[sources.git]\nenabled = true\n", r"^sources\.git: the key 'enabled' belongs in"),
+        ('[sources.git.kb]\nbranch = "main"\n', "unknown key: sources.git.kb.branch"),
+    ],
+)
+def test_decision_record_sources_and_prefixes_are_checked(
+    tmp_path: Path, tables: str, message: str
+) -> None:
+    file = tmp_path / "config.toml"
+    file.write_text('[scopes]\nproj = "/srv/proj"\n' + tables)
+    with pytest.raises(ConfigError, match=message):
+        load(path=file, home=tmp_path)
+
+
+def test_kb_mode_prefixes_name_scopes(tmp_path: Path) -> None:
+    file = tmp_path / "config.toml"
+    file.write_text('[scopes]\nproj = "/srv/proj"\n[adr.prefixes]\nproj = "PRJ"\nglobal = "GLB"\n')
+    assert load(path=file, home=tmp_path).adr.prefixes == {"proj": "PRJ", "global": "GLB"}
+    # a disabled git source is not checked, its prefix claims nothing
+    file.write_text(
+        '[sources.git.old]\nscope = "gone"\nprefix = "PRJ"\n[adr.prefixes]\npersonal = "PRJ"\n'
+    )
+    assert load(path=file, home=tmp_path).adr.prefixes == {"personal": "PRJ"}
 
 
 def test_kb_config_env_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -54,11 +54,15 @@ def words(text: str) -> set[str]:
 
 
 def family(kind: str) -> tuple[str, ...]:
-    """The kinds a record of *kind* can duplicate: a task another task, knowledge knowledge.
+    """The kinds a record of *kind* can duplicate: a task another task, a decision record
+    another decision record, other knowledge other knowledge.
 
-    A note on the same subject as a task is its context, not its duplicate.
+    A note on the same subject as a task is its context, not its duplicate; so is a note on
+    the subject of a decision record, which may be a read-only copy nobody appends to.
     """
-    return ("task",) if kind == "task" else KNOWLEDGE_KINDS
+    if kind in ("task", "adr"):
+        return (kind,)
+    return tuple(k for k in KNOWLEDGE_KINDS if k != "adr")
 
 
 class Corpus:

@@ -104,14 +104,21 @@ above: `append` and `edit` grow a record, `archive`, `supersede` and `merge` ret
 deleting anything, `skip` closes a missed window, `promote` ties a thread to a ticket, `index` prints
 the summary an assistant reads at session start, `context` lists what is known about a task's
 areas, `consolidate` proposes merges, condensing and archiving of knowledge records (and writes
-nothing), `tags` shows the vocabulary, `session` manages the session record, `backup` and
-`restore` handle the dumps, and `query` takes Cypher.
+nothing), `tags` shows the vocabulary, `session` manages the session record, `sync odoo` and
+`sync git` pull tickets and decision records in, `backup` and `restore` handle the dumps, and
+`query` takes Cypher.
 
 ## How it is organised
 
 A **record** is a node with an id, a title, a markdown body and a scope. Its kind is one of `task`,
-`note`, `howto`, `feedback`, `reference`, `decision` or `session`. Ids are never reused, and
-everything except a task also carries a slug you can type instead of the number.
+`note`, `howto`, `feedback`, `reference`, `decision`, `adr` or `session`. Ids are never reused, and
+everything except a task also carries a slug you can type instead of the number; a ticket or a
+decision record also answers to its key (`kb show SHOP-ADR-42`).
+
+A **decision record** (`adr`) is written where its project keeps them, in an Odoo, in the
+repository's `docs/adr` or in kb alone, and kb holds a copy of every one: draft, accepted,
+superseded or retired, the last two archived. `kb context` lists the live ones with the other
+knowledge, and a synced copy is read-only.
 
 A **scope** is `global`, `personal`, or the name of a project directory you configured. What you see
 depends on where you stand: inside a project you see that project plus `global`, and `--scope
@@ -143,7 +150,9 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | `scopes` | empty | project name to directory, the map behind the scope view; `kb scope add NAME` registers the current directory |
 | `calendar.country` | `PH` | whose public holidays are not working days |
 | `escalation.*` | 14/7/2 calendar days, 5/10/15 working days | when each schedule starts speaking up |
-| `sources.odoo.<name>.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them; one source per Odoo, each bound to a scope |
+| `sources.odoo.<name>.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them, and the project's decision records; one source per Odoo, each bound to a scope |
+| `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records, from the default branch; one source per scope |
+| `adr.prefixes` | empty | scope to key prefix: `kb add --kind adr` there issues `<prefix>-ADR-<n>` |
 | `neo4j.tx_log_preallocate` | `false` | `true` restores Neo4j's 256 MiB of empty space per transaction log |
 
 Every key, the Odoo sources and the per-record overrides are in
@@ -169,8 +178,10 @@ resolve. Recipes in [docs/migration.md](docs/migration.md).
 
 ## More
 
-- [docs/model.md](docs/model.md) — records, tags, duplicates, schedules, urgency, sessions
-- [docs/configuration.md](docs/configuration.md) — every config key, `.kb/tags.toml`, the Odoo sources
+- [docs/model.md](docs/model.md) — records, tags, duplicates, schedules, urgency, decision records,
+  sessions
+- [docs/configuration.md](docs/configuration.md) — every config key, `.kb/tags.toml`, the Odoo and
+  git sources
 - [docs/install.md](docs/install.md) — what is written where, upgrading, footprint
 - [docs/migration.md](docs/migration.md) — importing a markdown memory
 - [docs/adr/](docs/adr/) — why the hard-to-reverse choices were made

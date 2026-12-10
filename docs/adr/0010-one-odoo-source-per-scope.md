@@ -1,7 +1,9 @@
 # 0010 One Odoo source per scope
 
 Date: 2026-12-03
-Status: accepted; amends [0005](0005-records-events-and-links-in-the-graph.md)
+Status: accepted; amends [0005](0005-records-events-and-links-in-the-graph.md); amended by
+[0011](0011-kb-holds-every-decision-record.md) (the Odoo source brings its project's decision
+records too, and git sources are bound to a scope the same way)
 
 ## Context
 
