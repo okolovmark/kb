@@ -18,8 +18,9 @@ from typing import Any
 
 from neo4j import ManagedTransaction
 
-from kb import records, similar, tags
+from kb import adr, records, similar, tags
 from kb.calendar import local_date
+from kb.changes import Change
 from kb.config import LEGACY_SOURCE, Config, OdooSource
 
 # the one status record of the configs before named sources: the status of the source
@@ -39,10 +40,29 @@ OPTIONAL_FIELDS = [
     "planned_hours",
     "brief",
     "question_ids",
+    "decision_record_ids",
 ]
-# asked for presence only: the open rows are counted in a read of their own
-PRESENCE_ONLY = frozenset({"question_ids"})
+# the task side of project.decision.record: an Odoo whose tasks have it has decision records
+DECISIONS_MARKER = "decision_record_ids"
+# asked for presence only: the open rows are counted in a read of their own, the decision
+# records are read from their own model
+PRESENCE_ONLY = frozenset({"question_ids", DECISIONS_MARKER})
 QUESTION_MODEL = "project.task.question"
+DECISION_MODEL = "project.decision.record"
+# every decision record of the project, each sync: small fields only
+DECISION_FIELDS = [
+    "key",
+    "name",
+    "state",
+    "date_accepted",
+    "task_ids",
+    "module_names",
+    "superseded_by_id",
+    "amends_ids",
+    "write_date",
+]
+# read again only for a record whose write_date moved since kb stored it
+DECISION_BODY = ["body_markdown"]
 # task types with a kb type tag of the same meaning; the others have none
 TYPE_TAGS = {"bug": "bug", "feature": "feature"}
 RECORD_REF = re.compile(r"\[(\d+)\]")
@@ -78,27 +98,18 @@ class Duplicate:
 
 
 @dataclass
-class Change:
-    """What one sync does to one record: ``new``, the fields and links it changes, or closed."""
+class Fetched:
+    """What one sync read from Odoo: the open task rows, and the decision record rows of the
+    project (None where the Odoo has no ``project.decision.record``)."""
 
-    id: int | None  # None for a new record in a dry run: its id was rolled back
-    key: str
-    title: str
-    kind: str  # new | updated | closed
-    what: list[str] = field(default_factory=list)
-
-    def line(self) -> str:
-        if self.kind == "new":
-            return f"new {self.title}" + (f": {'; '.join(self.what)}" if self.what else "")
-        return f"[{self.id}] {self.key}: {'; '.join(self.what)}"
-
-    def to_json(self) -> dict[str, Any]:
-        return {"id": self.id, "key": self.key, "kind": self.kind, "changes": self.what}
+    tasks: list[dict[str, Any]]
+    decisions: list[dict[str, Any]] | None = None
 
 
 @dataclass
 class SyncResult:
-    """Counts of one successful sync, and what it changed record by record."""
+    """Counts of one successful sync, and what it changed record by record; ``decisions`` is
+    the decision records' part, None where the Odoo has none."""
 
     count: int = 0
     created: list[int] = field(default_factory=list)
@@ -108,9 +119,10 @@ class SyncResult:
     skipped: list[str] = field(default_factory=list)
     duplicates: list[Duplicate] = field(default_factory=list)
     changes: list[Change] = field(default_factory=list)
+    decisions: adr.Result | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        data = {
             "count": self.count,
             "created": self.created,
             "updated": self.updated,
@@ -120,16 +132,22 @@ class SyncResult:
             "possible_duplicates": [d.to_json() for d in self.duplicates],
             "changes": [c.to_json() for c in self.changes],
         }
+        if self.decisions is not None:
+            data["decisions"] = self.decisions.to_json()
+        return data
 
     def summary(self, *, previous_untracked: int | None, label: str = "") -> list[str]:
-        """One line of counts; the untracked list (capped) only when its size changed.
-        *label* names the source (`` (<name>)``) when more than one is enabled."""
+        """One line of counts, a second one for the decision records where the Odoo has them;
+        the untracked list (capped) only when its size changed. *label* names the source
+        (`` (<name>)``) when more than one is enabled."""
         lines = [
             f"odoo{label}: {self.count} open tasks, {len(self.created)} new, "
             f"{len(self.updated)} updated, {len(self.closed)} closed"
         ]
         if self.skipped:
             lines[0] += f", skipped rows: {'; '.join(self.skipped)}"
+        if self.decisions is not None:
+            lines.append(self.decisions.line(f"odoo{label}"))
         if self.untracked and len(self.untracked) != previous_untracked:
             shown = ", ".join(str(i) for i in self.untracked[:UNTRACKED_SHOWN])
             more = len(self.untracked) - UNTRACKED_SHOWN
@@ -148,17 +166,23 @@ class SyncResult:
         """Text lines and JSON of a dry run. The records it would create were rolled back with
         their ids, which the next write hands out again: a new record is named by its key,
         never by its id, and a duplicate hint says to promote the thread before a real sync."""
-        new = {c.id: c.key for c in self.changes if c.kind == "new"}
+        decided = self.decisions.changes if self.decisions is not None else []
+        new = {c.id: c.key for c in [*self.changes, *decided] if c.kind == "new"}
 
         def named(text: str) -> str:
             return RECORD_REF.sub(
                 lambda m: f"[new {new[int(m[1])]}]" if int(m[1]) in new else m[0], text
             )
 
-        changes = [
-            Change(None if c.id in new else c.id, c.key, c.title, c.kind, list(map(named, c.what)))
-            for c in self.changes
-        ]
+        def renamed(found: list[Change]) -> list[Change]:
+            return [
+                Change(
+                    None if c.id in new else c.id, c.key, c.title, c.kind, list(map(named, c.what))
+                )
+                for c in found
+            ]
+
+        changes, decision_changes = renamed(self.changes), renamed(decided)
         hints = [
             f"possible duplicate: new {d.new.title} ~ [{d.old.id}] {d.old.title}: "
             f"kb promote {d.old.id} {d.key} before a real sync creates it"
@@ -166,12 +190,14 @@ class SyncResult:
         ]
         counts = self.summary(previous_untracked=previous_untracked, label=label)
         counts = counts[: -len(hints) or None]
-        order = {"new": 0, "updated": 1, "closed": 2}
+        heads = 2 if self.decisions is not None else 1
+        order = {"new": 0, "updated": 1, "closed": 2, "archived": 3}
         lines = [
             "dry run: nothing written",
-            counts[0],
+            *counts[:heads],
             *(c.line() for c in sorted(changes, key=lambda c: order[c.kind])),
-            *counts[1:],
+            *(c.line() for c in sorted(decision_changes, key=lambda c: order[c.kind])),
+            *counts[heads:],
             *hints,
         ]
         data = {
@@ -184,6 +210,12 @@ class SyncResult:
                 for d in self.duplicates
             ],
         }
+        if self.decisions is not None:
+            data["decisions"] = {
+                **self.decisions.to_json(),
+                "created": [c.key for c in decision_changes if c.kind == "new"],
+                "changes": [c.to_json() for c in decision_changes],
+            }
         return lines, data
 
 
@@ -280,9 +312,16 @@ def open_questions(cfg: OdooSource, uid: int, password: str, task_ids: list[int]
 
 
 def fetch_tasks(cfg: OdooSource, password: str) -> list[dict[str, Any]]:
+    """The open task rows of :func:`fetch`."""
+    return fetch(cfg, password).tasks
+
+
+def fetch(cfg: OdooSource, password: str, known: dict[str, str | None] | None = None) -> Fetched:
     """Login, resolve the assignee (``assignee_login`` or the RPC user), then ``project.task``
     search_read of that user's open tasks, neither closed nor in a folded stage (project filter
-    if configured)."""
+    if configured); where the Odoo has decision records, every one of the project, whoever
+    wrote it. *known* maps the Odoo id of each decision record kb holds to the ``write_date``
+    it stored: only a record whose date moved has its body and tasks read again."""
     for key in ("url", "database", "username"):
         if not getattr(cfg, key):
             raise SyncError(f"sources.odoo.{key} is not set")
@@ -344,7 +383,93 @@ def fetch_tasks(cfg: OdooSource, password: str) -> list[dict[str, Any]]:
         counts = open_questions(cfg, uid, password, [row["id"] for row in result])
         for row in result:
             row["open_questions"] = counts.get(row["id"], 0)
-    return result
+    decisions = None
+    if DECISIONS_MARKER in present:
+        decisions = fetch_decisions(cfg, uid, password, known or {}, keyed="key" in present)
+    return Fetched(result, decisions)
+
+
+def _call(
+    cfg: OdooSource,
+    uid: int,
+    password: str,
+    model: str,
+    method: str,
+    *,
+    args: list[Any],
+    kwargs: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """One ``execute_kw`` that must answer with a list of rows."""
+    found = rpc(
+        cfg.url,
+        "object",
+        "execute_kw",
+        [cfg.database, uid, password, model, method, args, kwargs],
+        cfg.timeout,
+    )
+    if not isinstance(found, list):
+        raise SyncError(f"{model} {method} did not return a list")
+    return found
+
+
+def fetch_decisions(
+    cfg: OdooSource, uid: int, password: str, known: dict[str, str | None], *, keyed: bool
+) -> list[dict[str, Any]]:
+    """Every ``project.decision.record`` of the source's project (of every project at
+    ``project_id = 0``), whoever wrote it. Rows whose ``write_date`` differs from what kb stored
+    get ``body_markdown`` and ``task_keys`` (the keys of their tasks, ids where the Odoo has no
+    task keys); the others leave both out, and kb keeps what it has."""
+    domain = [["project_id", "=", cfg.project_id]] if cfg.project_id else []
+    rows = _call(
+        cfg,
+        uid,
+        password,
+        DECISION_MODEL,
+        "search_read",
+        args=[domain],
+        kwargs={"fields": DECISION_FIELDS},
+    )
+    moved = [row for row in rows if known.get(str(row["id"]), "") != row.get("write_date")]
+    if not moved:
+        return rows
+    bodies = _call(
+        cfg,
+        uid,
+        password,
+        DECISION_MODEL,
+        "read",
+        args=[[row["id"] for row in moved]],
+        kwargs={"fields": DECISION_BODY},
+    )
+    body_of = {row["id"]: row.get("body_markdown") or "" for row in bodies}
+    task_ids = sorted({i for row in moved for i in row.get("task_ids") or []})
+    key_of = {i: str(i) for i in task_ids}
+    if task_ids and keyed:
+        # search_read, not read: a task the user may not read is left out, not an error
+        for task in _call(
+            cfg,
+            uid,
+            password,
+            "project.task",
+            "search_read",
+            args=[[["id", "in", task_ids]]],
+            kwargs={"fields": ["key"], "context": {"active_test": False}},
+        ):
+            key_of[task["id"]] = task.get("key") or str(task["id"])
+    for row in moved:
+        if row["id"] in body_of:
+            row["body_markdown"] = body_of[row["id"]]
+            row["task_keys"] = [key_of[i] for i in row.get("task_ids") or []]
+    return rows
+
+
+def known_decisions(tx: ManagedTransaction, scope: str) -> dict[str, str | None]:
+    """``{Odoo id: write_date stored}`` of the decision records an Odoo source holds in *scope*."""
+    return {
+        rec.odoo_id: rec.odoo_write_date
+        for rec in adr.synced(tx, scope, "odoo")
+        if rec.odoo_id is not None
+    }
 
 
 def _date(value: Any, cfg: Config) -> dt.date | None:
@@ -445,6 +570,9 @@ LOCAL_AUTHORSHIP = ("edited", "promoted")
 # tagging a ticket is how it is taken into work (kb context asks for it), not a rewrite
 NOT_AUTHORSHIP_FIELDS = frozenset({"tags"})
 ORIGIN = "odoo-sync"
+DECISIONS_ORIGIN = adr.Origin(source="odoo", match="odoo_id", origin=ORIGIN, where="Odoo")
+# the end of a task link the change is reported on: the child of a PART_OF, the blocked task
+TASK_LINK_OWNERS = {"PART_OF": "a", "BLOCKS": "b"}
 
 
 def authored_locally(event: records.Event) -> bool:
@@ -553,6 +681,87 @@ def upsert(
         _apply(tx, plan, at=at, session=session, result=result)
     _close_vanished(tx, existing, matched, at=at, session=session, result=result)
     return result
+
+
+def upsert_decisions(
+    tx: ManagedTransaction,
+    rows: list[dict[str, Any]],
+    cfg: Config,
+    source: OdooSource,
+    *,
+    at: dt.datetime,
+    session: str | None,
+) -> adr.Result:
+    """The decision records of the source's project as read-only ``adr`` records of its scope
+    (adr.upsert): draft and accepted live, superseded and retired archived, the replacement
+    SUPERSEDES what it replaced, an amendment RELATED to what it amends. A row the mapping
+    rejects is skipped and named; its record stays as it is."""
+    scope = source.scope
+    if not scope:
+        raise SyncError("the source's scope is not set")
+    vocab = _vocabulary(cfg, scope)
+    key_of = {row["id"]: str(row.get("key") or row["id"]) for row in rows}
+    replaced: dict[int, list[str]] = {}
+    for row in rows:
+        by = row.get("superseded_by_id")
+        if isinstance(by, list) and by:
+            replaced.setdefault(by[0], []).append(key_of[row["id"]])
+    mapped: list[adr.Row] = []
+    skipped: list[str] = []
+    for row in rows:
+        try:
+            mapped.append(decision_row(row, cfg, vocab, key_of, replaced.get(row["id"], [])))
+        except (records.RecordError, KeyError, ValueError) as exc:
+            skipped.append(f"{key_of.get(row.get('id'), '?')} ({exc})")
+    result = adr.upsert(
+        tx,
+        mapped,
+        scope=scope,
+        origin=DECISIONS_ORIGIN,
+        at=at,
+        session=session,
+        # a skipped row is still in Odoo: its record is neither refreshed nor archived as gone
+        keep={str(row.get("id")) for row in rows},
+    )
+    result.count = len(rows)
+    result.skipped = skipped
+    return result
+
+
+def decision_row(
+    row: dict[str, Any],
+    cfg: Config,
+    vocab: tags.Vocabulary,
+    key_of: dict[int, str],
+    supersedes: list[str],
+) -> adr.Row:
+    """One ``project.decision.record`` row as an adr.Row: key and title, state, the day
+    accepted, area tags from its modules (as a task's), the body and tasks when read."""
+    key = key_of[row["id"]]
+    state = row.get("state") or ""
+    if state not in records.ADR_STATES:
+        raise records.RecordError(f"unknown state {state!r}")
+    title = " ".join(f"{key} {row.get('name') or ''}".split())
+    areas, _ = row_tags({"module_names": row.get("module_names")}, vocab)
+    extra: dict[str, Any] = {"odoo_id": str(row["id"])}
+    body = None
+    if "body_markdown" in row:
+        body = row["body_markdown"] or ""
+        extra["odoo_write_date"] = row.get("write_date") or None
+    amends = [key_of[i] for i in row.get("amends_ids") or [] if i in key_of]
+    return adr.Row(
+        ident=str(row["id"]),
+        key=key,
+        title=records.check_title(title[: records.TITLE_MAX]),
+        state=state,
+        accepted_on=_date(row.get("date_accepted"), cfg),
+        areas=areas,
+        body=body,
+        task_keys=row.get("task_keys"),
+        supersedes=supersedes,
+        amends=amends,
+        extra=extra,
+    )
 
 
 def _vocabulary(cfg: Config, scope: str) -> tags.Vocabulary:
@@ -706,40 +915,15 @@ def _sync_links(
                     for blocker in by_odoo.get(blocker_id, []):
                         wanted.add(("BLOCKS", blocker.id, task.id))
     in_result = {rec.id for recs in by_odoo.values() for rec in recs}
-    notes: list[tuple[int, str]] = []
-    rows = tx.run(
-        "MATCH (a:Record)-[l:PART_OF|BLOCKS {origin: $origin}]->(b:Record) "
-        "WHERE a.id IN $ids OR b.id IN $ids "
-        "RETURN type(l) AS type, a.id AS a, b.id AS b",
+    return records.reconcile_edges(
+        tx,
         origin=ORIGIN,
-        ids=sorted(in_result),
+        owner_end=TASK_LINK_OWNERS,
+        wanted=wanted,
+        owned=owned,
+        in_result=in_result,
+        at=at,
     )
-    present: set[tuple[str, int, int]] = set()
-    for row in list(rows):
-        edge = (row["type"], row["a"], row["b"])
-        present.add(edge)
-        owner, other = (row["a"], row["b"]) if row["type"] == "PART_OF" else (row["b"], row["a"])
-        if edge in wanted or (row["type"], owner) not in owned or other not in in_result:
-            continue
-        tx.run(
-            f"MATCH (:Record {{id: $a}})-[l:{row['type']} {{origin: $origin}}]->"
-            "(:Record {id: $b}) DELETE l",
-            a=row["a"],
-            b=row["b"],
-            origin=ORIGIN,
-        )
-        notes.append((owner, "-" + link_note(*edge)))
-    for edge in sorted(wanted - present):
-        rel, a, b = edge
-        made, _ = records.link(tx, records.get(tx, a), rel, records.get(tx, b), at, origin=ORIGIN)
-        if made:
-            notes.append((a if rel == "PART_OF" else b, "+" + link_note(*edge)))
-    return notes
-
-
-def link_note(rel: str, a: int, b: int) -> str:
-    """``PART_OF -> [parent]`` on the child, ``BLOCKS <- [blocker]`` on the blocked task."""
-    return f"PART_OF -> [{b}]" if rel == "PART_OF" else f"BLOCKS <- [{a}]"
 
 
 def _hours(value: float | None) -> str:

@@ -1,7 +1,8 @@
 # Configuration
 
 Every key of `config.toml`, the environment variables that override it, a project's tag
-vocabulary, and the optional Odoo source. Back to the [README](../README.md).
+vocabulary, the optional Odoo and git sources, and the key prefixes of decision records kept in
+kb. Back to the [README](../README.md).
 
 `~/.config/kb/config.toml`, override with `KB_CONFIG`. Missing file = defaults; unknown keys and
 wrong types are errors. `kb config init` writes this file, `kb config show` prints the effective
@@ -34,6 +35,15 @@ project_id = 0                           # 0 = every project
 scope = ""                               # kb scope the synced tasks get, one source per scope
 timeout = 10                             # seconds per RPC call
 
+[sources.git.default]                    # one table per repo: [sources.git.<name>]
+enabled = false
+path = ""                                # the checkout; empty = the [scopes] path of scope
+scope = ""                               # kb scope the decision records get, one source per scope
+prefix = ""                              # keys <prefix>-ADR-<file number>: KB-ADR-11
+
+[adr.prefixes]                           # scope = "PREFIX": kb add --kind adr issues PREFIX-ADR-<n>
+# my-project = "MYP"
+
 [calendar]
 country = "PH"
 extra_days_off = []                      # "YYYY-MM-DD"
@@ -58,6 +68,10 @@ dir = "~/kb-backups"
 
 The scope of every enabled Odoo source must be `global` or a `[scopes]` name, and no two enabled
 sources may share one; both are checked when the config loads. A disabled source is not checked.
+The same holds for the git sources, whose scope may also be `personal`; a git source bound to
+`global` or `personal` names its `path`. Every key prefix (a git source's `prefix`, an
+`[adr.prefixes]` value) is upper case letters and digits, a letter first, and given once:
+[Decision records](#decision-records).
 
 ### Registering a project
 
@@ -192,6 +206,31 @@ brings links and estimates; the rest come with OCA project_key and an AI-driven 
 | `brief` (a computed Markdown text) | `brief`, shown by `kb show` and searched by `kb search` |
 | `question_ids` (presence only) | `open_questions`: the task's question rows in state `open` |
 
+Where the task has `decision_record_ids` (asked for presence only, in the same `fields_get`),
+the Odoo has decision records, and the sync reads them too, every one of the source's project
+whoever wrote it (every project's at `project_id = 0`): a `search_read` of
+`project.decision.record` for `key`, `name`, `state`, `date_accepted`, `task_ids`,
+`module_names`, `superseded_by_id`, `amends_ids` and `write_date`, then a `read` of
+`body_markdown` for the records whose `write_date` differs from the one kb stored, and a
+`search_read` of `project.task` for the keys of their tasks (with `active_test` off; a task the
+user may not read keeps its id). An Odoo without the model syncs its tasks as before and says
+nothing more. The decision records get a line of their own,
+`odoo: 12 decision records, 1 new, 2 updated, 1 archived`, and `decisions` under `--json`.
+
+| Odoo field | On the `adr` record |
+| --- | --- |
+| `key`, `name` | `external_id` and the title `<key> <name>` |
+| `state` | `state`; superseded and retired are archived, draft and accepted live |
+| `date_accepted` | `accepted_on` |
+| `body_markdown` | the body, refreshed whenever Odoo's changes |
+| `task_ids` | `task_keys`: the tasks' keys |
+| `module_names` | an area tag per module whose name is an area of the scope's vocabulary, as a task's |
+| `superseded_by_id` | `SUPERSEDES` from the replacement to the record |
+| `amends_ids` | `RELATED` from the record to each record it amends |
+
+What this means for the records, and what kb refuses to write on them:
+[model.md](model.md#decision-records).
+
 `kb sync odoo --dry-run` runs the whole sync in a transaction it rolls back and prints what it
 would do, record by record: `new <title>: <what it arrives with>`, `[id] <key>: <change>; ...`,
 `[id] <key>: closed in Odoo` (`dry_run: true` and `changes` under `--json`). It writes nothing, a
@@ -248,3 +287,72 @@ A matched record that was closed with `kb done` while Odoo still lists the task 
 next sync: `done` cannot silence an Odoo task, `snooze` or `archive` can. An unchanged row moves
 `synced_at` only, never `updated_at`. The password file must be mode 0600 or 0400; a FUSE or exFAT
 mount (a synced Drive folder) refuses chmod, so keep it on a local filesystem.
+
+## Git sources
+
+One table per repository, `[sources.git.<name>]`, each bound to one kb scope: the decision
+records of a project in git mode. Keys a table leaves out come from the defaults above.
+
+```toml
+[scopes]
+kb = "~/projects/kb"
+
+[sources.git.kb]
+enabled = true
+scope = "kb"          # path left out: the scope's [scopes] path
+prefix = "KB"         # KB-ADR-11 for docs/adr/0011-<slug>.md
+```
+
+`kb sync git` syncs the enabled source bound to the scope of the current directory, with the
+same `--scope`, `--all`, `--dry-run` and `--json` as `kb sync odoo`: outside every scope, or in
+a scope no git source is bound to, it prints nothing and exits 0, so a project's session hook
+can run it beside `kb sync odoo`. It prints
+`git: 11 decision records, 1 new, 0 updated, 0 archived` (`git (<name>): …` with more than one
+source enabled), and `skipped: <file> (<why>); …` after the counts when files were skipped.
+A failure is one line on stderr, the next source still runs, and the exit is 0.
+
+The sync reads the files with git itself, at `origin/<default branch>` as the checkout last
+fetched it: the default branch is `refs/remotes/origin/HEAD`, which a clone sets (`git remote
+set-head origin --auto` sets it on a checkout that lacks it). It never fetches, and never reads
+the working tree, a local commit or another branch. Each Markdown file directly under `docs/adr`
+whose name starts with its number (`0011-<slug>.md`) is a record, `<prefix>-ADR-<number>`; a
+README or a template is not. The title is the first `#` heading without its number (the slug's
+words without a heading), the body what follows it. The front matter, between the first two
+`---` lines:
+
+```yaml
+---
+state: accepted          # draft | accepted | superseded | retired; required
+date: 2026-12-10         # the day it was accepted: accepted_on
+supersedes: [5]          # the records this one replaces: SUPERSEDES from this one
+amends: [0009-the-odoo-sync.md]   # RELATED from this one; a number, a file name or a key
+modules: [sale_stock]    # module names: an area tag each, where the name is an area
+areas: [kb]              # area tags of the scope's vocabulary, for repos without modules
+tasks: [SHOP-1204]       # task keys: task_keys
+---
+```
+
+kb reads a flat mapping: `key: value`, `key: [a, b]` and `key:` followed by `- item` lines,
+with `#` comments. A file without a known `state`, with a front matter kb cannot read or a key
+it does not know, or whose number another file has too, is skipped and named; its record, if
+it has one, stays as it is. A file gone from the branch archives its record (`gone from
+origin/main`).
+
+## Decision records
+
+A project in kb mode keeps its decision records in kb alone. `[adr.prefixes]` gives a scope its
+key prefix:
+
+```toml
+[adr.prefixes]
+personal = "ME"
+garden = "GDN"
+```
+
+`kb add "Title" --kind adr --scope garden --tag AREA` then creates `GDN-ADR-<n> Title`, `n` one
+above the highest number a record with that prefix carries or the prefix ever issued. A scope
+without a prefix is refused, naming this setting. The key is kb's to issue: `--source` and
+`--external-id` do not apply. Every scope may be named, `global` and `personal` too, and no
+prefix may be given twice, a git source's included. The rest is in
+[model.md](model.md#decision-records); the reasoning in
+[adr/0011](adr/0011-kb-holds-every-decision-record.md).

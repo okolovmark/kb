@@ -24,6 +24,7 @@ from neo4j.graph import Path as GraphPath
 from neo4j.time import Date, DateTime, Duration, Time
 
 from kb import (
+    adr,
     calendar,
     consolidate,
     db,
@@ -34,13 +35,16 @@ from kb import (
     scopes,
     service,
     similar,
+    sync_git,
     sync_odoo,
     tags,
     urgency,
 )
+from kb.changes import Change
 from kb.config import (
     Config,
     ConfigError,
+    GitSource,
     OdooSource,
     config_path,
     dump_toml,
@@ -698,7 +702,7 @@ def hidden_line(count: int) -> str:
 
 def record_line(rec: records.Record, extra: str = "") -> str:
     slug = f"  ({rec.slug})" if rec.slug else ""
-    return f"[{rec.id}] {rec.title}{slug}{extra}"
+    return f"[{rec.id}] {records.display_title(rec)}{slug}{extra}"
 
 
 def emit_record(app: App, rec: records.Record, extra: str = "", **more: Any) -> None:
@@ -812,6 +816,35 @@ def refuse_similar(app: App, found: list[similar.Similar]) -> None:
     click.get_current_context().exit(EXIT_SIMILAR)
 
 
+def adr_prefix(
+    app: App,
+    kind: str,
+    scope: str,
+    *,
+    draft: bool,
+    source: str,
+    external_id: str | None,
+) -> str | None:
+    """The key prefix a new decision record of *scope* gets, None for any other kind; a scope
+    without one is refused, naming the setting that gives it one."""
+    if kind != "adr":
+        if draft:
+            raise click.UsageError("--draft applies to --kind adr")
+        return None
+    if source != "manual" or external_id:
+        raise click.UsageError(
+            "--source and --external-id do not apply to an adr: kb issues its key, and a synced "
+            "one comes from kb sync odoo or kb sync git"
+        )
+    prefix = app.cfg.adr.prefixes.get(scope)
+    if not prefix:
+        raise click.ClickException(
+            f"scope {scope} has no key prefix for decision records; set one in "
+            f'{config_path(app.home)}: [adr.prefixes] {scope} = "PREFIX"'
+        )
+    return prefix
+
+
 @main.command(help="Create a record (a task unless --kind); prints [id] title (slug).")
 @click.argument("title")
 @click.option("--kind", "-k", type=click.Choice(ADD_KINDS), default="task", show_default=True)
@@ -852,6 +885,11 @@ def refuse_similar(app: App, found: list[similar.Similar]) -> None:
     help="Create it although similar open records exist (exit 5 otherwise); the created "
     "event names them.",
 )
+@click.option(
+    "--draft",
+    is_flag=True,
+    help="--kind adr only: a draft decision record; without it the record is accepted.",
+)
 @json_option
 @pass_app
 def add(
@@ -880,11 +918,14 @@ def add(
     external_id: str | None,
     journal_ref: str | None,
     distinct: bool,
+    draft: bool,
 ) -> None:
     """Check the tags, refuse when similar open records exist (unless --distinct), then create
-    the record, its created event and any --link edges in one transaction."""
+    the record, its created event and any --link edges in one transaction. A decision record
+    (``--kind adr``) gets the next key of its scope's prefix: ``<prefix>-ADR-<n> <title>``."""
     cfg = app.cfg
     scope = write_scope(cfg, scope_flag)
+    prefix = adr_prefix(app, kind, scope, draft=draft, source=source, external_id=external_id)
     scopes, _ = view_scopes(cfg, scope_flag)
     today = calendar.today(cfg)
     at = calendar.now(app.cfg)
@@ -929,11 +970,17 @@ def add(
             )
             if found and not distinct:
                 raise SimilarRecordsError(found)
+            key, extra = external_id, None
+            if prefix is not None:
+                key = adr.issue_key(tx, prefix)
+                extra = {"state": "draft" if draft else "accepted"}
+                if not draft:
+                    extra["accepted_on"] = today
             rec = records.create(
                 tx,
                 kind=kind,
                 scope=scope,
-                title=title,
+                title=f"{key} {title}" if prefix is not None else title,
                 at=at,
                 body=text,
                 summary=clean_summary,
@@ -942,7 +989,7 @@ def add(
                 pin_level="critical" if critical else None,
                 tags=unique_tags,
                 source=source,
-                external_id=external_id,
+                external_id=key,
                 journal_ref=journal_ref,
                 schedule=schedule,
                 session=app.stamp_of(current),
@@ -951,6 +998,7 @@ def add(
                     if distinct
                     else None
                 ),
+                extra=extra,
             )
             for rel, ref in link_specs:
                 target = records.resolve(tx, ref, scopes)
@@ -994,6 +1042,7 @@ def append(app: App, ref: str, text: str, scope_flag: str | None) -> None:
 
     def work(tx: ManagedTransaction) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
+        adr.read_only(rec, "append to")
         current = app.current_session(tx, scopes, at)
         records.add_event(
             tx,
@@ -1038,6 +1087,29 @@ def edited_tags(
     return result
 
 
+def check_state(app: App, rec: records.Record, state: str | None) -> None:
+    """``edit --state`` takes a decision record, and superseded only once one replaces it."""
+    if state is None:
+        return
+    if rec.kind != "adr":
+        raise records.RecordError(f"[{rec.id}] is a {rec.kind}; --state is a decision record's")
+    if state != "superseded" or rec.state == "superseded":
+        return
+    links = app.read(lambda tx: records.links_of(tx, rec.id))
+    if not any(lk.type == "SUPERSEDES" and lk.direction == "<-" for lk in links):
+        raise records.RecordError(
+            f"[{rec.id}] names no replacement: kb supersede {rec.id} NEW draws it and makes it "
+            "superseded"
+        )
+
+
+def keyed_title(rec: records.Record, title: str | None) -> str | None:
+    """A decision record's title keeps its key at the head, given or not."""
+    if title is None or rec.kind != "adr" or not rec.external_id:
+        return title
+    return f"{rec.external_id} {' '.join(title.split()).removeprefix(rec.external_id).strip()}"
+
+
 def append_paragraph(body: str, today: dt.date, text: str) -> str:
     """body += ``\\n\\n**<today>:** TEXT``."""
     paragraph = f"**{today}:** {text}"
@@ -1045,7 +1117,8 @@ def append_paragraph(body: str, today: dt.date, text: str) -> str:
 
 
 @main.command(
-    help="Change the title, summary, body or tags; with no flag, open $EDITOR on the body."
+    help="Change the title, summary, body, tags or a decision record's state; with no flag, open "
+    "$EDITOR on the body."
 )
 @click.argument("ref")
 @click.option("--title")
@@ -1056,6 +1129,12 @@ def append_paragraph(body: str, today: dt.date, text: str) -> str:
     "--tag", "add_tags", multiple=True, help="Add a tag from the record's vocabulary; repeatable."
 )
 @click.option("--untag", "drop_tags", multiple=True, help="Remove a tag; repeatable.")
+@click.option(
+    "--state",
+    type=click.Choice(records.ADR_STATES),
+    help="A decision record kept in kb: superseded and retired archive it, draft and accepted "
+    "bring it back; superseded needs its replacement first (kb supersede OLD NEW).",
+)
 @scope_option
 @json_option
 @pass_app
@@ -1069,22 +1148,30 @@ def edit(
     body: str | None,
     add_tags: tuple[str, ...],
     drop_tags: tuple[str, ...],
+    state: str | None,
     scope_flag: str | None,
 ) -> None:
-    """Write only what changed; an edited event only when something did."""
+    """Write only what changed; an edited event only when something did. A synced decision
+    record takes tags and a summary only: its title, body and state are its source's."""
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
+    today = calendar.today(app.cfg)
     new_body = read_body(body, body_file)
     with cli_errors():
         rec = app.read(lambda tx: records.resolve(tx, ref, scopes))
+        nothing = title is None and summary is None and new_body is None and state is None
+        editor = nothing and not add_tags and not drop_tags
+        if editor or title is not None or new_body is not None or state is not None:
+            adr.read_only(rec, "change")
+        check_state(app, rec, state)
         new_tags = edited_tags(app.cfg, rec, add_tags, drop_tags)
-        nothing = title is None and summary is None and new_body is None
-        if nothing and not add_tags and not drop_tags:
+        if editor:
             edited = click.edit(rec.body, extension=".md")
             new_body = edited if edited is not None else rec.body
             if new_body.endswith("\n") and not rec.body.endswith("\n"):
                 new_body = new_body.rstrip("\n")
         changes: dict[str, Any] = {}
+        title = keyed_title(rec, title)
         if title is not None and records.check_title(title) != rec.title:
             changes["title"] = records.check_title(title)
         if summary is not None and records.check_summary(summary) != rec.summary:
@@ -1093,6 +1180,8 @@ def edit(
             changes["body"] = new_body
         if new_tags != rec.tags:
             changes["tags"] = new_tags
+        if state is not None:
+            changes.update(adr.state_changes(rec, state, at, today))
         if not changes:
             emit_record(app, rec, "  unchanged")
             return
@@ -1178,7 +1267,7 @@ def show(app: App, ref: str, scope_flag: str | None) -> None:
         )
         return
     lines = [
-        f"[{rec.id}] {rec.title}",
+        f"[{rec.id}] {records.display_title(rec)}",
         *([rec.summary] if rec.summary else []),
         f"kind: {rec.kind}  scope: {rec.scope}  slug: {rec.slug or '-'}  "
         f"tags: {', '.join(rec.tags) or '-'}  pinned: {rec.pin_level or 'no'}  "
@@ -1198,6 +1287,11 @@ def show(app: App, ref: str, scope_flag: str | None) -> None:
             lines.append(f"estimate: {hours}  open questions: {asked}")
     if rec.kind == "session":
         lines.append(session_state_line(rec))
+    if rec.kind == "adr":
+        lines.append(
+            f"state: {rec.state or '-'}  accepted: {rec.accepted_on or '-'}  "
+            f"tasks: {', '.join(rec.task_keys) or '-'}"
+        )
     meta = f"created: {stamp(rec.created_at)}  updated: {stamp(rec.updated_at)}"
     if rec.archived_at:
         meta += f"  archived: {stamp(rec.archived_at)}"
@@ -1308,7 +1402,10 @@ def search(
             hits = run(records.lucene_escape(query_text))
     app.emit(
         {"hits": [{**r.to_json(), "score": s} for r, s in hits], "plain_text": plain},
-        "\n".join(f"[{r.id}] {r.kind} {r.slug or '-'} {r.title}  {s:.2f}" for r, s in hits),
+        "\n".join(
+            f"[{r.id}] {r.kind} {r.slug or '-'} {records.display_title(r)}  {s:.2f}"
+            for r, s in hits
+        ),
     )
 
 
@@ -1839,6 +1936,7 @@ def archive(app: App, ref: str, reason: str, scope_flag: str | None) -> None:
 
     def work(tx: ManagedTransaction) -> tuple[records.Record, bool]:
         rec = records.resolve(tx, ref, scopes)
+        adr.read_only(rec, "retire or supersede")
         if rec.archived_at is not None:
             return rec, False
         current = app.current_session(tx, scopes, at)
@@ -1851,7 +1949,10 @@ def archive(app: App, ref: str, reason: str, scope_flag: str | None) -> None:
     emit_record(app, rec, "  · archived" if written else "  already archived", written=written)
 
 
-@main.command(help="NEW supersedes OLD: SUPERSEDES edge new->old, OLD archived.")
+@main.command(
+    help="NEW supersedes OLD: SUPERSEDES edge new->old, OLD archived (a decision record: "
+    "superseded)."
+)
 @click.argument("old")
 @click.argument("new")
 @scope_option
@@ -1863,6 +1964,7 @@ def supersede(app: App, old: str, new: str, scope_flag: str | None) -> None:
 
     def work(tx: ManagedTransaction) -> tuple[records.Record, records.Record]:
         old_rec, new_rec = records.resolve(tx, old, scopes), records.resolve(tx, new, scopes)
+        adr.read_only(old_rec, "supersede")
         current = app.current_session(tx, scopes, at)
         sid = app.stamp_of(current)
         records.link(tx, new_rec, "SUPERSEDES", old_rec, at)
@@ -1873,7 +1975,12 @@ def supersede(app: App, old: str, new: str, scope_flag: str | None) -> None:
             tx, new_rec.id, "superseded", at, note=f"supersedes [{old_rec.id}]", session=sid
         )
         touch_session(tx, current, at, old_rec.id, new_rec.id)
-        return records.touch(tx, old_rec.id, at, archived_at=at), records.touch(tx, new_rec.id, at)
+        # a decision record kept in kb follows its archive: superseded
+        state = {"state": "superseded"} if old_rec.kind == "adr" else {}
+        return (
+            records.touch(tx, old_rec.id, at, archived_at=at, **state),
+            records.touch(tx, new_rec.id, at),
+        )
 
     with cli_errors():
         old_rec, new_rec = app.write(work)
@@ -1897,6 +2004,7 @@ def merge(app: App, dup: str, keep: str, scope_flag: str | None) -> None:
         dup_rec, keep_rec = records.resolve(tx, dup, scopes), records.resolve(tx, keep, scopes)
         if dup_rec.id == keep_rec.id:
             raise records.RecordError("DUP and KEEP are the same record")
+        adr.read_only(dup_rec, "retire or supersede")
         current = app.current_session(tx, scopes, at)
         sid = app.stamp_of(current)
         moved = records.move_edges_and_events(tx, dup_rec, keep_rec)
@@ -2418,8 +2526,8 @@ class _DryRun(Exception):  # noqa: N818 - a rollback carrying its result, not an
 
 @sync.command(
     "odoo",
-    help="Upsert my open Odoo tasks as Task records, from the source bound to the cwd scope; "
-    "exit 0 on any failure.",
+    help="Upsert my open Odoo tasks as Task records and the project's decision records as Adr "
+    "records, from the source bound to the cwd scope; exit 0 on any failure.",
 )
 @click.option(
     "--dry-run",
@@ -2473,12 +2581,17 @@ def _sync_source(
     rows: list[dict[str, Any]] | None = None
     try:
         password = sync_odoo.read_password(source.password_file)
-        rows = sync_odoo.fetch_tasks(source, password)
-        fetched = rows
+        known = app.read(lambda tx: sync_odoo.known_decisions(tx, source.scope))
+        fetched = sync_odoo.fetch(source, password, known)
+        rows = fetched.tasks
 
         def work(tx: ManagedTransaction) -> tuple[sync_odoo.SyncResult, int | None]:
             previous = sync_odoo.read_status(tx, name) or {}
-            result = sync_odoo.upsert(tx, fetched, cfg, source, at=at, session=app.session)
+            result = sync_odoo.upsert(tx, fetched.tasks, cfg, source, at=at, session=app.session)
+            if fetched.decisions is not None:
+                result.decisions = sync_odoo.upsert_decisions(
+                    tx, fetched.decisions, cfg, source, at=at, session=app.session
+                )
             if dry_run:
                 raise _DryRun(result, previous.get("untracked"))
             sync_odoo.write_meta(
@@ -2487,7 +2600,7 @@ def _sync_source(
                 at,
                 ok=True,
                 error=None,
-                count=len(fetched),
+                count=len(fetched.tasks),
                 untracked=len(result.untracked),
             )
             return result, previous.get("untracked")
@@ -2524,6 +2637,119 @@ def _record_sync_failure(
         app.write(
             lambda tx: sync_odoo.write_meta(tx, source, at, ok=False, error=error, count=count)
         )
+
+
+class _GitDryRun(Exception):  # noqa: N818 - a rollback carrying its result, not an error
+    """Raised inside a git sync's transaction to roll it back with the result in hand."""
+
+    def __init__(self, result: adr.Result) -> None:
+        super().__init__("dry run")
+        self.result = result
+
+
+@sync.command(
+    "git",
+    help="Upsert the decision records of a repository's docs/adr, read at origin/<default "
+    "branch> without a fetch, from the source bound to the cwd scope; exit 0 on any failure.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Print what one sync would change, record by record, and write nothing.",
+)
+@click.option("--scope", "scope_flag", help="The source bound to this scope; default: the cwd's.")
+@click.option("--all", "every", is_flag=True, help="Every enabled source, one after the other.")
+@json_option
+@pass_app
+def sync_git_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) -> None:
+    """The enabled git source bound to the cwd scope (``--scope``'s): none is silent, as a
+    session hook runs this in every project. ``--all``: every enabled source. A failure is one
+    stderr line per source, the next one still runs, and the exit is 0."""
+    if every and scope_flag:
+        raise click.UsageError("--all and --scope are exclusive")
+    cfg = app.cfg
+    at = calendar.now(cfg)
+    chosen = cfg.sources.enabled_git()
+    if not every:
+        scope = resolve_scope(cfg, scope_flag)
+        chosen = {name: source for name, source in chosen.items() if source.scope == scope}
+        if not chosen and scope_flag:
+            click.echo(f"kb sync git: no enabled source has the scope {scope_flag!r}", err=True)
+    label = len(cfg.sources.enabled_git()) > 1
+    outcomes = [
+        _sync_git_source(app, name, source, at, dry_run=dry_run, label=label)
+        for name, source in chosen.items()
+    ]
+    if app.as_json:
+        if every:
+            app.emit({"sources": [data for _, data in outcomes]}, "")
+        else:
+            for lines, data in outcomes:
+                if lines is not None:
+                    app.emit(data, "")
+        return
+    text = "\n".join(line for lines, _ in outcomes for line in lines or [])
+    if text:
+        click.echo(text)
+
+
+def _sync_git_source(
+    app: App, name: str, source: GitSource, at: dt.datetime, *, dry_run: bool, label: bool
+) -> tuple[list[str] | None, dict[str, Any]]:
+    """One git source's sync: its lines and JSON; a failure gives None for the lines, the error
+    in the JSON and one stderr line."""
+    cfg = app.cfg
+    head = f"git ({name})" if label else "git"
+    tag = {"source": name, "scope": source.scope}
+    try:
+        ref, files = sync_git.fetch(cfg, source)
+
+        def work(tx: ManagedTransaction) -> adr.Result:
+            result = sync_git.upsert(tx, files, cfg, source, ref=ref, at=at, session=app.session)
+            if dry_run:
+                raise _GitDryRun(result)
+            return result
+
+        try:
+            result = app.write(work)
+        except _GitDryRun as planned:
+            result = planned.result
+    except (
+        sync_git.SyncError,
+        click.ClickException,
+        Neo4jError,
+        DriverError,
+        OSError,
+        ValueError,
+    ) as exc:
+        message = exc.message if isinstance(exc, click.ClickException) else str(exc)
+        click.echo(f"kb sync {head}: {message}", err=True)
+        return None, {**tag, "error": message}
+    order = {"new": 0, "updated": 1, "archived": 2}
+    changes = sorted(result.changes, key=lambda c: order[c.kind])
+    if not dry_run:
+        return [result.line(head)], {**tag, "ref": ref, **result.to_json()}
+    new = {c.id: c.key for c in changes if c.kind == "new"}
+
+    def named(text: str) -> str:
+        return sync_odoo.RECORD_REF.sub(
+            lambda m: f"[new {new[int(m[1])]}]" if int(m[1]) in new else m[0], text
+        )
+
+    shown = [
+        Change(None if c.id in new else c.id, c.key, c.title, c.kind, list(map(named, c.what)))
+        for c in changes
+    ]
+    lines = ["dry run: nothing written", result.line(head), *(c.line() for c in shown)]
+    data = {
+        **tag,
+        "ref": ref,
+        **result.to_json(),
+        "dry_run": True,
+        "created": [c.key for c in shown if c.kind == "new"],
+        "changes": [c.to_json() for c in shown],
+    }
+    return lines, data
 
 
 # --- index ------------------------------------------------------------------------------
@@ -2745,8 +2971,8 @@ def shared_tags(rec: records.Record, wanted: list[str]) -> list[str]:
 
 @main.command(
     help="What to read before working on a record: its area and type tags, the knowledge "
-    "records sharing an area or a type, and the other open tasks in its areas. Exit 4 on a "
-    "record with no area tag."
+    "records (decision records included) sharing an area or a type, and the other open tasks "
+    "in its areas. Exit 4 on a record with no area tag."
 )
 @click.argument("ref")
 @scope_option
@@ -2790,7 +3016,8 @@ def context(app: App, ref: str, scope_flag: str | None) -> None:
     tasks.sort(key=lambda t: (-len(shared_tags(t, areas)), t.id))
 
     def knowledge_line(k: records.Record) -> str:
-        return f"  [{k.id}] {k.kind} {k.title}" + (f" — {k.summary}" if k.summary else "")
+        text = f"  [{k.id}] {k.kind} {records.display_title(k)}"
+        return text + (f" — {k.summary}" if k.summary else "")
 
     lines = [record_line(rec), f"areas: {', '.join(areas)}"]
     lines += [f"types: {', '.join(types)}"] if types else []
@@ -2813,6 +3040,7 @@ def context(app: App, ref: str, scope_flag: str | None) -> None:
                     "slug": k.slug,
                     "title": k.title,
                     "summary": k.summary,
+                    "state": k.state,
                     "areas": shared_tags(k, areas),
                     "types": shared_tags(k, types),
                 }

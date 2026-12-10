@@ -19,11 +19,17 @@ from kb.calendar import local_date
 from kb.config import Config
 from kb.db import COUNTER_NAME, FULLTEXT_INDEX, next_id
 
-KINDS = ("task", "note", "howto", "feedback", "reference", "decision", "session")
+KINDS = ("task", "note", "howto", "feedback", "reference", "decision", "adr", "session")
 LABELS = {kind: kind.capitalize() for kind in KINDS}
 SCHEDULES = ("hard", "soft", "window", "age", "once")
 DAYS = ("work", "off", "any")
-SOURCES = ("manual", "odoo")
+# where a record's truth lives: kb itself, an Odoo, or a git repository (decision records)
+SOURCES = ("manual", "odoo", "git")
+# a decision record's states; the last two are archived (docs/adr/0011)
+ADR_STATES = ("draft", "accepted", "superseded", "retired")
+ADR_ARCHIVED_STATES = frozenset({"superseded", "retired"})
+# <prefix>-ADR-<n>: the key of a decision record, whatever its source
+ADR_KEY = re.compile(r"^([A-Z][A-Z0-9]*)-ADR-(\d+)$")
 # where a session came from: the SessionStart matcher, or the journal migration
 SESSION_SOURCES = ("startup", "resume", "clear", "compact", "fork", "migrated")
 REL_TYPES = ("RELATED", "SUPERSEDES", "BLOCKS", "OPENED_IN", "TOUCHED", "PART_OF")
@@ -51,8 +57,8 @@ SESSION_SLUG = re.compile(r"^\d{4}-\d{2}-\d{2}-\d+$")
 SESSION_WINDOW = dt.timedelta(hours=24)
 WINDOW_ALIASES = {"weekend": "FREQ=WEEKLY;BYDAY=SA,SU", "sat,sun": "FREQ=WEEKLY;BYDAY=SA,SU"}
 REL_PATTERN = "|".join(REL_TYPES)
-# what kb context and kb consolidate read; kb index prints the same kinds by default
-KNOWLEDGE_KINDS = ("note", "howto", "feedback", "reference", "decision")
+# what kb context reads; kb consolidate and kb index leave decision records (adr) out
+KNOWLEDGE_KINDS = ("note", "howto", "feedback", "reference", "decision", "adr")
 # Lucene query syntax: escaped, a title is searched as the words it is made of
 LUCENE_SPECIAL = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
 LUCENE_OPERATORS = re.compile(r"\b(AND|OR|NOT|TO)\b")
@@ -111,6 +117,15 @@ class Record:
     estimate: float | None = None
     open_questions: int | None = None
     odoo_tags: list[str] = field(default_factory=list)
+    # a decision record (adr): its state, the day it was accepted, the keys of its tasks, the
+    # area tags a sync gave it (the ones it may take away again), and what the Odoo sync matches
+    # it by (the Odoo id) and reads its body again on (write_date)
+    state: str | None = None
+    accepted_on: dt.date | None = None
+    task_keys: list[str] = field(default_factory=list)
+    synced_tags: list[str] = field(default_factory=list)
+    odoo_id: str | None = None
+    odoo_write_date: str | None = None
     session_id: str | None = None
     opened_at: dt.datetime | None = None
     closed_at: dt.datetime | None = None
@@ -184,6 +199,23 @@ def check_kind(kind: str) -> str:
     if kind not in KINDS:
         raise RecordError(f"unknown kind {kind!r}; one of {', '.join(KINDS)}")
     return kind
+
+
+def check_adr_state(state: str) -> str:
+    if state not in ADR_STATES:
+        raise RecordError(f"unknown state {state!r}; one of {', '.join(ADR_STATES)}")
+    return state
+
+
+def adr_key(prefix: str, number: int) -> str:
+    """``<prefix>-ADR-<number>``, the number without leading zeros."""
+    return f"{prefix}-ADR-{number}"
+
+
+def display_title(rec: Record) -> str:
+    """The title, with `` (draft)`` after a decision record in draft: a draft shows up in search
+    and context, marked."""
+    return f"{rec.title} (draft)" if rec.kind == "adr" and rec.state == "draft" else rec.title
 
 
 def check_pin_level(level: str) -> str:
@@ -317,13 +349,25 @@ def check_visible(rec: Record, scopes: list[str] | None) -> Record:
 
 
 def resolve(tx: ManagedTransaction, ref: str, scopes: list[str] | None = None) -> Record:
-    """A record by integer id or slug, inside the view *scopes* (None = every scope)."""
+    """A record by integer id, slug or key (``external_id``: a ticket's, a decision record's),
+    inside the view *scopes* (None = every scope). A slug is lower case and a key is not, so
+    the two never meet; a key several records in the view carry is refused, naming them."""
     if ref.isdigit():
         return check_visible(get(tx, int(ref)), scopes)
     node = tx.run("MATCH (r:Record {slug: $slug}) RETURN r", slug=ref).single()
-    if node is None:
+    if node is not None:
+        return check_visible(Record.from_node(node["r"]), scopes)
+    keyed = [
+        Record.from_node(row["r"])
+        for row in tx.run("MATCH (r:Record {external_id: $key}) RETURN r ORDER BY r.id", key=ref)
+    ]
+    if not keyed:
         raise RecordError(f"no record {ref}")
-    return check_visible(Record.from_node(node["r"]), scopes)
+    visible = [r for r in keyed if scopes is None or r.scope in scopes]
+    if len(visible) > 1:
+        ids = ", ".join(f"[{r.id}]" for r in visible)
+        raise RecordError(f"{ref} is the key of several records: {ids}; name one by id")
+    return check_visible(visible[0] if visible else keyed[0], scopes)
 
 
 def exists(tx: ManagedTransaction, record_id: int) -> bool:
@@ -740,6 +784,62 @@ def link(
         origin=origin,
     )
     return True, displaced
+
+
+def link_note(rel: str, a: int, b: int, owner_end: str) -> str:
+    """How an edge reads on the record that owns it: ``REL -> [b]`` on its start (a child's
+    PART_OF), ``REL <- [a]`` on its end (a blocked task's BLOCKS)."""
+    return f"{rel} -> [{b}]" if owner_end == "a" else f"{rel} <- [{a}]"
+
+
+def reconcile_edges(
+    tx: ManagedTransaction,
+    *,
+    origin: str,
+    owner_end: dict[str, str],
+    wanted: set[tuple[str, int, int]],
+    owned: set[tuple[str, int]],
+    in_result: set[int],
+    at: dt.datetime,
+) -> list[tuple[int, str]]:
+    """Make a sync's edges match what its source says: the *wanted* ``(type, a, b)`` drawn,
+    marked *origin*; an edge of that origin removed once the source drops it, while it is of a
+    type the owning record speaks for (``(type, owner) in owned``) and its other end is still in
+    the result. An edge to a record gone from the result stays (the sync cannot tell why it
+    went), and an edge drawn by hand is never touched. *owner_end* names, per type, the end
+    that owns the edge (``a`` or ``b``); returns ``(owner, +note | -note)`` per change."""
+    types = "|".join(sorted(owner_end))
+    rows = tx.run(
+        f"MATCH (a:Record)-[l:{types} {{origin: $origin}}]->(b:Record) "
+        "WHERE a.id IN $ids OR b.id IN $ids "
+        "RETURN type(l) AS type, a.id AS a, b.id AS b",
+        origin=origin,
+        ids=sorted(in_result),
+    )
+    notes: list[tuple[int, str]] = []
+    present: set[tuple[str, int, int]] = set()
+    for row in list(rows):
+        edge = (row["type"], row["a"], row["b"])
+        present.add(edge)
+        a_owns = owner_end[row["type"]] == "a"
+        owner, other = (row["a"], row["b"]) if a_owns else (row["b"], row["a"])
+        if edge in wanted or (row["type"], owner) not in owned or other not in in_result:
+            continue
+        tx.run(
+            f"MATCH (:Record {{id: $a}})-[l:{row['type']} {{origin: $origin}}]->"
+            "(:Record {id: $b}) DELETE l",
+            a=row["a"],
+            b=row["b"],
+            origin=origin,
+        )
+        notes.append((owner, "-" + link_note(*edge, owner_end[row["type"]])))
+    for edge in sorted(wanted - present):
+        rel, a, b = edge
+        made, _ = link(tx, get(tx, a), rel, get(tx, b), at, origin=origin)
+        if made:
+            end = owner_end[rel]
+            notes.append((a if end == "a" else b, "+" + link_note(*edge, end)))
+    return notes
 
 
 def unlink(tx: ManagedTransaction, a: Record, rel: str, b: Record) -> int:
