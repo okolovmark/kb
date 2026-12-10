@@ -1,3 +1,8 @@
+---
+state: accepted
+date: 2026-09-11
+areas: [kb]
+---
 # 0003 One database with scopes
 
 Date: 2026-09-11

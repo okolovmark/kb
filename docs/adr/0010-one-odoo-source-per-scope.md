@@ -1,3 +1,9 @@
+---
+state: accepted
+date: 2026-12-03
+amends: [5]
+areas: [kb]
+---
 # 0010 One Odoo source per scope
 
 Date: 2026-12-03

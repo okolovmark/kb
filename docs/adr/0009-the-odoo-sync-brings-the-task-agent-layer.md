@@ -1,3 +1,9 @@
+---
+state: accepted
+date: 2026-11-18
+amends: [6, 7]
+areas: [kb]
+---
 # 0009 The Odoo sync brings the task's agent layer
 
 Date: 2026-11-18

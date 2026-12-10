@@ -1,3 +1,9 @@
+---
+state: accepted
+date: 2026-10-28
+amends: [7]
+areas: [kb]
+---
 # 0008 Type tags pull knowledge by topic
 
 Date: 2026-10-28

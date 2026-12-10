@@ -1,3 +1,8 @@
+---
+state: accepted
+date: 2026-10-22
+areas: [kb]
+---
 # 0007 Area tags from a repo-owned closed vocabulary
 
 Date: 2026-10-22
