@@ -33,8 +33,10 @@ the same way, or into kb as hand-written notes.
   body is the block, with the annotation as its first line and its section as its last. A
   record per term is what lets `kb context` hand a task the few terms of its areas instead of
   the whole file, and `kb search --kind term` find one.
-- **Areas and links come from the text.** A term carries every area of the scope's vocabulary
-  its text names as a whole word, and the names of an optional `_Areas_:` line; a name there
+- **Areas and links come from the text.** A term carries every module-like area of the scope's
+  vocabulary (a name with `_`, as a module's technical name has) its text names as a whole word,
+  and the names of an optional `_Areas_:` line; a plain word area such as `pipeline` or `home`
+  is prose as often as the area, so only `_Areas_` gives it. A name there
   outside the vocabulary is a warning, never a new area (0007). It is `RELATED` to the tasks
   and decision records in its view whose keys it names, edges of their own origin
   (`glossary-sync`), rebuilt on every sync, never touching the decision records' (`git-sync`).

@@ -302,7 +302,8 @@ and what the sync reads: [configuration.md](configuration.md#the-glossary).
   the slug `<scope>_term_<name>`, `source` is `git`, `origin` `glossary-sync`.
 - **Body**: the term's block, its annotation as a first line `(<annotation>)`, its section as a
   last line `Section: <heading>`.
-- **Tags**: the scope's areas named in the term, and those on its `_Areas_:` line;
+- **Tags**: the scope's module-like areas (a name with `_`) named in the term, and those on its
+  `_Areas_:` line;
   `synced_tags` holds the ones the sync gave, the only ones it takes away again.
 - **Links**: `RELATED` to the tasks and decision records in its scope and `global` whose keys
   it names, rebuilt on every sync.

@@ -418,9 +418,11 @@ What is left of a sales order once part of it shipped. See SHOP-ADR-3.
   `<scope>_term_<name>`, body the block, with `(<annotation>)` as its first line when there is
   one and `Section: <heading>` as its last when a `##` (or deeper) heading is above it; a `#`
   heading is the file's title, no section.
-- **Area tags**: every area of the scope's vocabulary whose name appears in the term as a whole
-  word (case as written; `_` and `-` belong to a word, so `shop_sale` is not `sale`), and the
-  names on an optional `_Areas_:` line (comma or space separated). A name there outside the
+- **Area tags**: every module-like area of the scope's vocabulary (a name with `_`, as a
+  module's technical name has) whose name appears in the term as a whole word (case as written;
+  `_` and `-` belong to a word, so `shop_sale` is not `sale`), and the names on an optional
+  `_Areas_:` line (comma or space separated). A plain word area (`crm`, `pipeline`, `home`) is
+  prose as often as it is the area, so only the `_Areas_:` line gives it. A name there outside the
   vocabulary is a warning naming the term; the term keeps its other areas. Synced tags are
   remembered in `synced_tags` and follow the file; a tag added by hand stays.
 - **Links**: `RELATED` from the term to every record in its scope and `global` whose key it

@@ -361,7 +361,9 @@ def test_decision_records_and_terms_in_one_sync(kb_env, repo: Path) -> None:
     """With a prefix the source reads docs/adr too, first, so a term links to a decision record
     the same sync brings; another glossary file is read where the config names it."""
     adr = "---\nstate: accepted\n---\n# 0001 Remainders stay open\n\nThey do.\n"
-    glossary_text = "## Selling\n**SO remainder**:\nSee PRJ-ADR-1, in crm.\n"
+    glossary_text = (
+        "## Selling\n**SO remainder**:\nSee PRJ-ADR-1, in shop_sale; the crm pipeline.\n"
+    )
     commit(
         repo,
         {"docs/adr/0001-remainders.md": adr, "docs/glossary.md": glossary_text},
@@ -379,7 +381,8 @@ def test_decision_records_and_terms_in_one_sync(kb_env, repo: Path) -> None:
         "git: 1 terms, 1 new, 0 updated, 0 archived",
     ]
     assert links(kb_env) == {("SO remainder", "PRJ-ADR-1", "glossary-sync")}
-    assert terms(kb_env)["SO remainder"]["tags"] == ["crm"]
+    # shop_sale is module-like and named; crm is a plain word, prose until an _Areas_ line names it
+    assert terms(kb_env)["SO remainder"]["tags"] == ["shop_sale"]
     data = kb_json("sync", "git", "--scope", "proj", "--dry-run")
     assert (data["count"], data["terms"]["count"], data["dry_run"]) == (1, 1, True)
     # the decision records' own edges are another origin's, untouched by the glossary's

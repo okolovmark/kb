@@ -176,11 +176,14 @@ def mentioned(text: str, names: Iterable[str]) -> list[str]:
 
 def areas_of(term: Term, vocab: tags.Vocabulary) -> tuple[list[str], list[str]]:
     """The area tags of a term, and the names on its ``_Areas_`` line outside the vocabulary:
-    every area named there or appearing as a whole word in the term."""
+    every area named there, and every module-like area (a name with ``_``, as a module's
+    technical name has) appearing as a whole word in the term. A plain word area (pipeline,
+    deploy, home) is prose as often as it is the area, so only the ``_Areas_`` line gives it."""
     named = named_areas(term.block)
     known = [n for n in named if n in vocab.areas]
     unknown = [n for n in named if n not in vocab.areas]
-    return list(dict.fromkeys(known + mentioned(term.text, vocab.areas))), unknown
+    modules = [a for a in vocab.areas if "_" in a]
+    return list(dict.fromkeys(known + mentioned(term.text, modules))), unknown
 
 
 def keys(text: str) -> list[str]:
