@@ -217,6 +217,28 @@ def test_a_git_record_follows_main_and_is_a_read_only_copy(kb_env, repo: Path) -
     kb("edit", "PRJ-ADR-1", "--summary", "kb's own line", "--scope", "proj")
 
 
+def test_a_git_record_that_comes_back_is_unarchived_as_a_change(kb_env, repo: Path) -> None:
+    """A file gone from main archives its record; the file back unarchives the same record with
+    a synced event and an updated count, never a silent write."""
+    kb("sync", "git", "--scope", "proj")
+    first = decisions(kb_env)["PRJ-ADR-1"]
+    commit(repo, {"docs/adr/0001-records-live-in-the-graph.md": None}, "drop 0001")
+    git(repo, "push", "-q", "origin", "main")
+    git(kb_env.proj, "fetch", "-q")
+    gone = kb("sync", "git", "--scope", "proj").output
+    assert ", 1 archived" in gone
+    assert decisions(kb_env)["PRJ-ADR-1"]["archived_at"] is not None
+    commit(repo, {"docs/adr/0001-records-live-in-the-graph.md": FIRST}, "0001 back")
+    git(repo, "push", "-q", "origin", "main")
+    git(kb_env.proj, "fetch", "-q")
+    back = kb("sync", "git", "--scope", "proj", "--dry-run").output.splitlines()
+    assert back[1].startswith("git: 5 decision records, 0 new, 1 updated, 0 archived")
+    assert back[2:] == [f"[{first['id']}] PRJ-ADR-1: back from the archive"]
+    kb("sync", "git", "--scope", "proj")
+    after = decisions(kb_env)["PRJ-ADR-1"]
+    assert after["id"] == first["id"] and after.get("archived_at") is None
+
+
 def test_a_checkout_without_origin_head_fails_alone_and_exits_0(kb_env) -> None:
     git(kb_env.proj, "init", "-q", "-b", "main")
     kb_env.config_file.write_text(
