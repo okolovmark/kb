@@ -75,7 +75,7 @@
           nativeBuildInputs = [ pkgs.makeWrapper ];
           installPhase = ''
             mkdir -p $out/bin
-            for bin in kb kb-setup; do
+            for bin in kb kb-setup kb-server; do
               makeWrapper ${kbEnv}/bin/$bin $out/bin/$bin \
                 --set-default KB_PG_BIN ${postgresql}/bin \
                 --set KB_BUILD_REV ${buildRev} \
@@ -100,7 +100,8 @@
         };
 
         devShells.default = pkgs.mkShell {
-          packages = [ kbDevEnv pkgs.uv postgresql ];
+          # openssl: the server tests make a CA and a certificate as kb-server init does
+          packages = [ kbDevEnv pkgs.uv postgresql pkgs.openssl ];
           env = {
             KB_PG_BIN = "${postgresql}/bin";
             # uv must not manage a venv beside the nix one

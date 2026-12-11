@@ -17,6 +17,8 @@ dependencies = [
 [project.scripts]
 kb = "kb.cli:main"
 kb-setup = "kb.setup:main"
+# the team server's own commands, run by the units of server/ on the box (docs/server.md)
+kb-server = "kb.server:main"
 
 [dependency-groups]
 dev = [
