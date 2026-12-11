@@ -42,6 +42,9 @@ scope = ""                               # kb scope the records get, one source 
 prefix = ""                              # docs/adr keyed <prefix>-ADR-<n>: KB-ADR-11; empty = none
 glossary = "CONTEXT.md"                  # one term record per **Term**:; empty = none
 
+[adr]
+stale_hours = 24                         # a copy of synced decision records older is unavailable
+
 [adr.prefixes]                           # scope = "PREFIX": kb add --kind adr issues PREFIX-ADR-<n>
 # my-project = "MYP"
 
@@ -304,10 +307,13 @@ in the Meta node). A row the mapping rejects (no dates) is skipped and named in 
 records stay as they are, neither refreshed nor closed.
 
 Each source's outcome lands in its own `(:Meta {name: "odoo_sync:<name>"})`: `at`, `ok`, `error`,
-`count` (kept from the last good run when the failure came before any row was fetched). A failure
-prints one line on stderr, the next source still runs, and the exit is 0; `kb today` then starts
-with `Odoo: sync failed, data as of <at>: <error>` (`Odoo (<name>): …` with more than one source
-enabled). It shows the status of the source bound to the scope it shows, and of every enabled
+`count` (kept from the last good run when the failure came before any row was fetched), `ok_at`
+(the last successful run, which a failure keeps: the time of the copy kb holds), and from a
+successful run `decision_model` (whether the Odoo has `project.decision.record`) and `decisions`
+(how many records of the project it gave; absent without the model). A failure prints one line on
+stderr, the next source still runs, and the exit is 0; `kb today` then starts with
+`Odoo: sync failed at <at>, data as of <ok_at>: <error>` (`Odoo (<name>): …` with more than one
+source enabled; `data as of an earlier sync` for a status from before `ok_at` was kept). It shows the status of the source bound to the scope it shows, and of every enabled
 source outside every scope; under `--json`, `odoo` is the status of the one source the view
 shows and `odoo_sources` lists every one. The single `(:Meta {name: "odoo_sync"})` of the
 configs before named sources is read as the status of the source `default` until that source's
@@ -456,3 +462,32 @@ without a prefix is refused, naming this setting. The key is kb's to issue: `--s
 prefix may be given twice, a git source's included. The rest is in
 [model.md](model.md#decision-records); the reasoning in
 [adr/0011](adr/0011-kb-holds-every-decision-record.md).
+
+### Whether the copy can be read
+
+kb holds a copy of each project's decision records, made by its last sync, so an empty search can
+mean "no record says so" or "kb has no copy". `kb adr check [--scope S]` tells them apart, one
+line per problem, those that stop a reader first:
+
+- `decision records unavailable: …` (exit 1): no source of decision records is set for the scope
+  (an Odoo source, a git source with a prefix, or a kb prefix); a source has never synced, or
+  never successfully; its Odoo has no `project.decision.record`; its last successful sync is older
+  than `[adr] stale_hours` (24 by default); kb holds no record of the scope though a source is
+  set and no sync said that source has none.
+- `decision records may be out of date: …` (exit 0): the last sync failed, and the copy from the
+  last successful one is younger than `stale_hours`; or the scope holds records of a source with
+  no status yet (a git source synced by a kb that kept none), a copy of unknown age until its
+  next sync. Reads go on on that copy.
+
+Each line names the fix. Nothing wrong prints `decision records available: <n> of <scope>`
+(nothing with `--quiet`); `--json` gives `scope`, `count`, `configured`, `available`,
+`unavailable` and `out_of_date`. A zero is no problem in kb mode, or when the source's last
+successful sync saw no record: a project without decision records yet. The git sync keeps its
+own status the same way, `(:Meta {name: "git_sync:<name>"})` with `at`, `ok`, `error`, `ok_at`
+and `decisions`.
+
+The reads say it too, on stderr after their output, each line as `kb <command>: <problem>`:
+`kb search --kind adr` and `kb show` of a decision record (or of a decision record key kb does
+not hold) for the scope they read, `kb context` for the record's scope when that scope has a
+source of decision records. A reader that meets a `decision records unavailable` line knows the
+answer it got is no answer.

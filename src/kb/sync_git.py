@@ -253,6 +253,40 @@ def file_row(file: AdrFile, number: int, prefix: str, vocab: tags.Vocabulary) ->
     )
 
 
+# --- status -----------------------------------------------------------------------------
+
+META_NAME = "git_sync"
+
+
+def meta_name(source: str) -> str:
+    """The status record of one git source: ``git_sync:<name>``."""
+    return f"{META_NAME}:{source}"
+
+
+def read_status(tx: ManagedTransaction, source: str) -> dict[str, Any] | None:
+    """The outcome of the source's last run, None before its first."""
+    return records.get_meta(tx, meta_name(source))
+
+
+def write_meta(
+    tx: ManagedTransaction,
+    source: str,
+    at: dt.datetime,
+    *,
+    ok: bool,
+    error: str | None,
+    decisions: int | None = None,
+) -> None:
+    """``(:Meta {name: 'git_sync:<source>'})``: the outcome of the last run, as the Odoo sync
+    keeps its own: ``ok_at`` the last success, which a failure keeps, and ``decisions`` the
+    decision records the branch held then (removed for a source without a prefix)."""
+    props: dict[str, Any] = {"at": at, "ok": ok, "error": error}
+    if ok:
+        props["ok_at"] = at
+        props["decisions"] = decisions  # None removes the property
+    records.set_meta(tx, meta_name(source), **props)
+
+
 # --- sync -------------------------------------------------------------------------------
 
 

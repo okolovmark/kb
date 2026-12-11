@@ -253,6 +253,56 @@ def test_a_checkout_without_origin_head_fails_alone_and_exits_0(kb_env) -> None:
     assert kb("sync", "git").output == ""
 
 
+def git_status(kb_env, source: str = "repo") -> dict[str, Any] | None:
+    rows, _, _ = kb_env.driver.execute_query(
+        "MATCH (m:Meta {name: $name}) RETURN m", name=f"git_sync:{source}", database_="neo4j"
+    )
+    return dict(rows[0]["m"]) if rows else None
+
+
+def test_a_git_sync_keeps_its_status_and_kb_adr_check_reads_it(kb_env, repo: Path) -> None:
+    """A git source with a prefix: never synced is unavailable; a sync keeps at, ok,
+    ok_at and decisions; a failure later keeps ok_at, a warning while the copy is young."""
+    checked = kb("adr", "check", "--scope", "proj", code=1)
+    assert checked.output == (
+        "decision records unavailable: the git source repo has never synced, so kb holds none "
+        "of its decision records. Fix: kb sync git\n"
+    )
+    kb("sync", "git", "--scope", "proj")
+    state = git_status(kb_env)
+    assert state["ok"] is True and state["ok_at"] == state["at"] and "error" not in state
+    assert state["decisions"] == 5  # every numbered file, the skipped ones included
+    live = kb_json("adr", "check", "--scope", "proj")["count"]
+    assert (
+        kb("adr", "check", "--scope", "proj").output
+        == f"decision records available: {live} of proj\n"
+    )
+    # records synced by a kb that kept no git status: a copy of unknown age, read on
+    kb_env.driver.execute_query("MATCH (m:Meta {name: 'git_sync:repo'}) DELETE m")
+    assert kb("adr", "check", "--scope", "proj").output == (
+        "decision records may be out of date: the git source repo has no sync status yet, so "
+        "the age of the copy kb holds is unknown. Fix: kb sync git\n"
+    )
+    kb("sync", "git", "--scope", "proj")
+    state = git_status(kb_env)
+    # the checkout loses origin/HEAD: the sync fails, the copy stays
+    git(kb_env.proj, "remote", "set-head", "origin", "--delete")
+    kb("sync", "git", "--scope", "proj")
+    failed = git_status(kb_env)
+    assert failed["ok"] is False and failed["ok_at"] == state["ok_at"]
+    assert "origin/HEAD is not set" in failed["error"]
+    line = kb("adr", "check", "--scope", "proj").output
+    assert line.startswith("decision records may be out of date: the last sync of the git source")
+    assert kb("search", "graph", "--kind", "adr", "--scope", "proj").stderr == f"kb search: {line}"
+
+
+def test_kb_mode_holds_the_truth_so_a_zero_is_no_warning(kb_env) -> None:
+    """A scope with a kb prefix keeps its records in kb itself: none yet is none."""
+    with_prefix(kb_env)
+    assert kb("adr", "check", "--scope", "proj").output == "decision records available: 0 of proj\n"
+    assert kb("search", "anything", "--kind", "adr", "--scope", "proj").stderr == ""
+
+
 @pytest.mark.parametrize(
     ("text", "meta", "rest"),
     [

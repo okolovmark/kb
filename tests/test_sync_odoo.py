@@ -376,8 +376,9 @@ def test_server_down_sets_meta_ok_false_and_today_says_so(kb_env) -> None:
     assert today.exit_code == 0
     lines = today.output.splitlines()
     assert lines[0] == "kb today 2026-09-14 (proj)"
-    assert lines[1].startswith("Odoo: sync failed, data as of ")
-    assert "127.0.0.1:1" in lines[1]
+    # never synced successfully: no copy, so no time to name
+    assert lines[1].startswith("Odoo: sync failed at ")
+    assert ", data as of an earlier sync: http://127.0.0.1:1:" in lines[1]
 
 
 def test_bad_password_and_missing_auth_file(kb_env, odoo: FakeOdoo) -> None:
@@ -1256,7 +1257,7 @@ def test_each_source_has_its_own_status_and_today_shows_its_scopes(
     assert meta(kb_env, None) is None
 
     proj = runner.invoke(main, ["today", "--scope", "proj"]).output.splitlines()
-    assert proj[1].startswith("Odoo (work): sync failed, data as of ")
+    assert proj[1].startswith("Odoo (work): sync failed at ")
     assert "127.0.0.1:1" in proj[1]
     assert runner.invoke(main, ["today"]).output.splitlines()[1] == proj[1]  # the cwd is proj
     other = runner.invoke(main, ["today", "--scope", "other"]).output
@@ -1366,7 +1367,10 @@ def test_a_flat_odoo_table_syncs_as_before_and_takes_its_status_over(
     )
     runner = CliRunner()
     today = runner.invoke(main, ["today"]).output.splitlines()  # from proj
-    assert today[1] == "Odoo: sync failed, data as of 2026-09-13 01:00Z: old failure"
+    # a status of old has no ok_at: the failure's time is no copy's
+    assert today[1] == (
+        "Odoo: sync failed at 2026-09-13 01:00Z, data as of an earlier sync: old failure"
+    )
     assert kb_json(runner, "today")["odoo"]["source"] == "default"
     down = runner.invoke(main, ["sync", "odoo"])
     assert down.exit_code == 0
@@ -1669,3 +1673,218 @@ def test_a_synced_decision_record_is_a_read_only_copy(kb_env, odoo_adr: FakeOdoo
     assert tagged.exit_code == 0, tagged.output
     assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
     assert decisions(kb_env)["SHOP-ADR-2"]["tags"] == ["demo", "tooling"]  # a hand tag stays
+
+
+# --- whether the copy can be read (kb adr check) -----------------------------------------
+
+
+def check(runner: CliRunner, *args: str) -> tuple[int, list[str]]:
+    """``kb adr check``'s exit code and lines."""
+    result = runner.invoke(main, ["adr", "check", *args])
+    return result.exit_code, result.output.splitlines()
+
+
+def age_copy(kb_env, hours: int, *, ok: bool | None = None) -> None:
+    """Move the source's last success (and, for an ok status, its last run) *hours* back."""
+    kb_env.driver.execute_query(
+        "MATCH (m:Meta {name: $name}) SET m.ok_at = m.ok_at - duration({hours: $hours}) "
+        "WITH m WHERE m.ok SET m.at = m.ok_at",
+        name=f"odoo_sync:{SOURCE}",
+        hours=hours,
+        database_="neo4j",
+    )
+    if ok is not None:
+        kb_env.driver.execute_query(
+            "MATCH (m:Meta {name: $name}) SET m.ok = $ok",
+            name=f"odoo_sync:{SOURCE}",
+            ok=ok,
+            database_="neo4j",
+        )
+
+
+def test_a_scope_without_a_source_of_decision_records_is_said_unavailable(
+    kb_env, monkeypatch
+) -> None:
+    """No source, no kb prefix: kb adr check exits 1 and names the fix; an ADR search
+    and a show of an ADR key say it on stderr; kb context, a read of everything, stays quiet."""
+    runner = CliRunner()
+    code, lines = check(runner)
+    assert code == 1
+    assert lines == [
+        "decision records unavailable: no source of decision records is set for proj, so kb "
+        "holds none and every ADR search comes back empty. Fix: add a [sources.odoo.<name>] (or "
+        f"a [sources.git.<name>] with a prefix) bound to this scope to {kb_env.config_file} (kb "
+        "docs/configuration.md), then kb sync odoo"
+    ]
+    data = json.loads(runner.invoke(main, ["--json", "adr", "check"]).stdout)
+    assert (data["scope"], data["count"], data["configured"], data["available"]) == (
+        "proj",
+        0,
+        False,
+        False,
+    )
+    searched = runner.invoke(main, ["search", "context flag", "--kind", "adr"])
+    assert (searched.exit_code, searched.stdout) == (0, "")
+    assert searched.stderr.startswith(
+        "kb search: decision records unavailable: no source of decision records is set for proj"
+    )
+    missed = runner.invoke(main, ["show", "SHOP-ADR-55"])
+    assert missed.exit_code == 1
+    assert "kb show: decision records unavailable: no source" in missed.stderr
+    assert "no record SHOP-ADR-55" in missed.output
+    note = kb_json(runner, "add", "How we test the demo", "--kind", "note", "--tag", "demo")
+    context = runner.invoke(main, ["context", str(note["id"])])
+    assert (context.exit_code, context.stderr) == (0, "")
+    # other reads say nothing either: a search of every kind is no ADR read
+    assert runner.invoke(main, ["search", "demo"]).stderr == ""
+    # outside every scope there is no scope to check, unless one is named
+    monkeypatch.chdir(kb_env.home)
+    outside = runner.invoke(main, ["adr", "check"])
+    assert outside.exit_code == 2 and "outside every scope" in outside.output
+    assert check(runner, "--scope", "proj")[0] == 1
+    assert runner.invoke(main, ["search", "x", "--kind", "adr"]).stderr == ""
+
+
+def test_a_synced_copy_is_available_and_its_status_keeps_what_the_sync_saw(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    """A successful sync sets ok_at, decision_model and decisions; check is quiet with
+    --quiet, one line without; the reads print nothing on stderr."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    state = meta(kb_env)
+    assert state["ok"] is True and state["ok_at"] == state["at"]
+    assert (state["decision_model"], state["decisions"]) == (True, 5)
+    # three live: the superseded and the retired one are archived
+    assert check(runner) == (0, ["decision records available: 3 of proj"])
+    quiet = runner.invoke(main, ["adr", "check", "--quiet"])
+    assert (quiet.exit_code, quiet.output) == (0, "")
+    assert runner.invoke(main, ["search", "rule", "--kind", "adr"]).stderr == ""
+    assert runner.invoke(main, ["show", "SHOP-ADR-2"]).stderr == ""
+    note = kb_json(runner, "add", "How we test the demo", "--kind", "note", "--tag", "demo")
+    assert runner.invoke(main, ["context", str(note["id"])]).stderr == ""
+
+
+def test_an_odoo_without_the_model_and_a_copy_never_made_are_unavailable(
+    kb_env, odoo: FakeOdoo
+) -> None:
+    """A source that never synced; one whose Odoo has no project.decision.record; a status
+    of an older kb (no decision_model) with no record in kb: each is unavailable."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    code, lines = check(runner)
+    assert code == 1
+    assert lines == [
+        "decision records unavailable: the Odoo source work has never synced, so kb holds none "
+        "of its decision records. Fix: kb sync odoo"
+    ]
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    state = meta(kb_env)
+    assert state["decision_model"] is False and "decisions" not in state
+    code, lines = check(runner)
+    assert code == 1
+    assert lines == [
+        "decision records unavailable: the Odoo of the source work has no "
+        "project.decision.record, so kb holds no decision record of it. Fix: install the model "
+        "there, or bind the scope to the source that keeps the records"
+    ]
+    # an older kb's status says nothing of decision records: the empty scope speaks
+    kb_env.driver.execute_query(
+        "MATCH (m:Meta {name: $name}) REMOVE m.decision_model, m.ok_at",
+        name=f"odoo_sync:{SOURCE}",
+        database_="neo4j",
+    )
+    code, lines = check(runner)
+    assert code == 1
+    assert lines == [
+        "decision records unavailable: kb holds no decision record of proj though a source is "
+        "set for it, and no sync said that source has none. Fix: kb sync odoo"
+    ]
+
+
+def test_a_project_without_decision_records_is_no_warning(kb_env, odoo_adr: FakeOdoo) -> None:
+    """The Odoo has the model and the project none: a real zero, said by the sync."""
+    odoo_adr.decisions = []
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    assert (meta(kb_env)["decision_model"], meta(kb_env)["decisions"]) == (True, 0)
+    assert check(runner) == (0, ["decision records available: 0 of proj"])
+    assert runner.invoke(main, ["search", "anything", "--kind", "adr"]).stderr == ""
+
+
+def test_a_failed_sync_warns_with_the_copy_s_age_until_the_limit(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    """A failure keeps ok_at: under [adr] stale_hours the copy is out of date (exit 0, reads
+    warn and go on), past it unavailable (exit 1); a successful sync that old is unavailable too;
+    a failure before any success has no copy at all."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    synced = meta(kb_env)["ok_at"]
+    configure(kb_env, "http://127.0.0.1:1")  # the Odoo goes away
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    state = meta(kb_env)
+    assert state["ok"] is False and state["ok_at"] == synced and state["at"] > synced
+    at, ok_at = (f"{v.to_native():%Y-%m-%d %H:%M}Z" for v in (state["at"], synced))
+    error = state["error"]
+    out_of_date = (
+        f"decision records may be out of date: the last sync of the Odoo source work failed at "
+        f"{at} ({error}); reads use the copy from {ok_at}, 0 h old"
+    )
+    assert check(runner) == (0, [out_of_date])
+    searched = runner.invoke(main, ["search", "rule", "--kind", "adr"])
+    assert "SHOP-ADR-2 Accepted rule" in searched.stdout
+    assert searched.stderr == f"kb search: {out_of_date}\n"
+    note = kb_json(runner, "add", "How we test the demo", "--kind", "note", "--tag", "demo")
+    context = runner.invoke(main, ["context", str(note["id"])])
+    assert context.stderr == f"kb context: {out_of_date}\n"
+    shown = runner.invoke(main, ["show", "SHOP-ADR-2"])
+    assert shown.exit_code == 0 and shown.stderr == f"kb show: {out_of_date}\n"
+
+    age_copy(kb_env, 25)
+    ok_at = f"{meta(kb_env)['ok_at'].to_native():%Y-%m-%d %H:%M}Z"
+    code, lines = check(runner)
+    assert code == 1
+    assert lines == [
+        f"decision records unavailable: the copy is from {ok_at}, 25 h old (limit 24 h); the "
+        f"last sync failed at {at}: {error}. Fix: what the error names, then kb sync odoo"
+    ]
+    # the limit is the config's
+    kb_env.config_file.write_text(kb_env.config_file.read_text() + "[adr]\nstale_hours = 48\n")
+    assert check(runner)[0] == 0
+    age_copy(kb_env, 48)  # 73 h: said in days past two
+    assert ", 3 days old (limit 48 h); the last sync failed at " in check(runner)[1][0]
+
+    # a sync that succeeded long ago and never ran since: old, not failed
+    age_copy(kb_env, 0, ok=True)
+    kb_env.driver.execute_query(
+        "MATCH (m:Meta {name: $name}) SET m.at = m.ok_at",
+        name=f"odoo_sync:{SOURCE}",
+        database_="neo4j",
+    )
+    code, lines = check(runner)
+    assert code == 1
+    assert lines[0].endswith(", 3 days old (limit 48 h). Fix: kb sync odoo")
+
+
+def test_a_failure_before_any_success_has_no_copy_to_read(kb_env) -> None:
+    configure(kb_env, "http://127.0.0.1:1")
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    code, lines = check(runner)
+    assert code == 1
+    assert lines[0].startswith(
+        "decision records unavailable: the Odoo source work has never synced successfully; the "
+        "last sync failed at "
+    )
+    assert lines[0].endswith("Connection refused. Fix: what the error names, then kb sync odoo")
+
+
+def test_stale_hours_must_be_an_hour_or_more(kb_env) -> None:
+    kb_env.config_file.write_text(kb_env.config_file.read_text() + "[adr]\nstale_hours = 0\n")
+    result = CliRunner().invoke(main, ["adr", "check"])
+    assert result.exit_code != 0
+    assert "adr.stale_hours: 0 is not a number of hours" in result.output

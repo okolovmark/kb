@@ -25,6 +25,7 @@ from neo4j.time import Date, DateTime, Duration, Time
 
 from kb import (
     adr,
+    adr_check,
     calendar,
     consolidate,
     db,
@@ -1330,6 +1331,27 @@ def edit(
 # --- show / search / links / graph / log ------------------------------------------------
 
 
+ShowRead = tuple[records.Record, list[records.Event], list[records.Link], list[int]]
+
+
+def _show_read(
+    app: App, work: Callable[[ManagedTransaction], ShowRead], ref: str, flag: str | None
+) -> ShowRead:
+    """``kb show``'s read; a decision record read, or a decision record key not found, is
+    followed by what is wrong with the copy of its scope (warn_decision_records)."""
+    try:
+        with cli_errors():
+            found = app.write(work)
+    except click.ClickException:
+        if records.ADR_KEY.match(ref.strip().upper()):
+            warn_decision_records(app, resolve_scope(app.cfg, flag), "kb show")
+        raise
+    rec = found[0]
+    if rec.kind == "adr":
+        warn_decision_records(app, rec.scope, "kb show")
+    return found
+
+
 @main.command(help="Header, schedule, urgency, body, links and the last 10 events.")
 @click.argument("ref")
 @scope_option
@@ -1342,9 +1364,7 @@ def show(app: App, ref: str, scope_flag: str | None) -> None:
     today = calendar.today(cfg)
     at = calendar.now(cfg)
 
-    def work(
-        tx: ManagedTransaction,
-    ) -> tuple[records.Record, list[records.Event], list[records.Link], list[int]]:
+    def work(tx: ManagedTransaction) -> ShowRead:
         rec = records.resolve(tx, ref, scopes)
         events = records.events_of(tx, rec.id)
         if rec.kind == "task":
@@ -1354,8 +1374,7 @@ def show(app: App, ref: str, scope_flag: str | None) -> None:
         blocked_by = records.blockers(tx, [rec.id]).get(rec.id, [])
         return rec, events, records.links_of(tx, rec.id), blocked_by
 
-    with cli_errors():
-        rec, events, links, blocked_by = app.write(work)
+    rec, events, links, blocked_by = _show_read(app, work, ref, scope_flag)
     links, hidden = split_links(links, scopes)
     urgency_info = (
         urgency.as_json(rec, today, cfg, events, blocked_by=blocked_by)
@@ -1523,6 +1542,8 @@ def search(
             for r, s in hits
         ),
     )
+    if kind == "adr":
+        warn_decision_records(app, resolve_scope(cfg, scope_flag), "kb search")
 
 
 @main.command(help="Relationships of a record, grouped by type, with direction.")
@@ -1800,7 +1821,12 @@ def standup(
     # every open task below normal, listed or not: what the panes fold under "others"
     others = sum(1 for r in rows if r.level < urgency.NORMAL)
     shown_status = {
-        source: {**status, "source": source, "at": stamp(status.get("at"))}
+        source: {
+            **status,
+            "source": source,
+            "at": stamp(status.get("at")),
+            "ok_at": stamp(status["ok_at"]) if status.get("ok_at") else None,
+        }
         for source, status in statuses.items()
         if status is not None
     }
@@ -1844,8 +1870,8 @@ def standup(
         return
     lines = [f"kb {name} {today} ({label})"]
     lines += [
-        f"Odoo{odoo_label(cfg, status['source'])}: sync failed, data as of {status['at']}: "
-        f"{status.get('error')}"
+        f"Odoo{odoo_label(cfg, status['source'])}: sync failed at {status['at']}, data as of "
+        f"{status['ok_at'] or 'an earlier sync'}: {status.get('error')}"
         for status in failed
     ]
     lines += [f"[{r.task.id}] L{r.level} {r.name}  {r.task.title}  · {r.reason}" for r in shown]
@@ -2722,6 +2748,7 @@ def _sync_source(
                 error=None,
                 count=len(fetched.tasks),
                 untracked=len(result.untracked),
+                decisions=result.decisions.count if result.decisions is not None else None,
             )
             return result, previous.get("untracked")
 
@@ -2841,6 +2868,14 @@ def _sync_git_source(
                 )
             if dry_run:
                 raise _GitDryRun(decisions, terms)
+            sync_git.write_meta(
+                tx,
+                name,
+                at,
+                ok=True,
+                error=None,
+                decisions=decisions.count if decisions is not None else None,
+            )
             return decisions, terms
 
         try:
@@ -2856,6 +2891,11 @@ def _sync_git_source(
         ValueError,
     ) as exc:
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
+        if not dry_run:
+            with contextlib.suppress(
+                click.ClickException, Neo4jError, DriverError, OSError, ValueError
+            ):
+                app.write(lambda tx: sync_git.write_meta(tx, name, at, ok=False, error=message))
         click.echo(f"kb sync {head}: {message}", err=True)
         return None, {**tag, "error": message}
     new = {
@@ -3207,6 +3247,69 @@ def context(app: App, ref: str, scope_flag: str | None) -> None:
         },
         "\n".join(lines),
     )
+    # a scope that keeps no decision records says nothing here; kb adr check and an ADR search
+    # name that case
+    warn_decision_records(app, rec.scope, "kb context", configured_only=True)
+
+
+# --- decision records -------------------------------------------------------------------
+
+
+def warn_decision_records(
+    app: App, scope: str | None, command: str, *, configured_only: bool = False
+) -> None:
+    """After a read of decision records: what kb adr check finds wrong with the scope's copy,
+    one ``<command>: <problem>`` line each on stderr, so an empty or old answer is never taken
+    for "no record says so". ``configured_only``: silent for a scope without a source of them.
+    Never fails the read it follows."""
+    if scope is None:
+        return
+    cfg = app.cfg
+    now = calendar.now(cfg)
+    try:
+        found = app.read(lambda tx: adr_check.check(tx, cfg, scope, now))
+    except Neo4jError, DriverError, OSError, ValueError:
+        return
+    if configured_only and not found.configured:
+        return
+    for line in found.lines:
+        click.echo(f"{command}: {line}", err=True)
+
+
+@main.group("adr", help="The decision records kb holds.")
+def adr_group() -> None:
+    """Group for the adr subcommands."""
+    pass
+
+
+@adr_group.command(
+    "check",
+    help="Whether the decision records of a scope can be read: a source of them is set, its "
+    "last sync succeeded within [adr] stale_hours, and kb holds its records. One line per "
+    "problem; exit 1 when they are unavailable, 0 when the last sync failed but the copy is "
+    "younger than the limit.",
+)
+@click.option("--scope", "scope_flag", help="The scope to check; default: the cwd's.")
+@click.option("--quiet", is_flag=True, help="Print nothing when nothing is wrong.")
+@json_option
+@pass_app
+def adr_check_cmd(app: App, scope_flag: str | None, quiet: bool) -> None:
+    """``decision records unavailable: …`` and ``decision records may be out of date: …`` lines,
+    the ones that stop a reader first; ``decision records available: <n> of <scope>`` when
+    there is none, unless ``--quiet``."""
+    cfg = app.cfg
+    scope = resolve_scope(cfg, scope_flag)
+    if scope is None:
+        raise click.UsageError("outside every scope: name one with --scope")
+    now = calendar.now(cfg)
+    with cli_errors():
+        found = app.read(lambda tx: adr_check.check(tx, cfg, scope, now))
+    lines = found.lines
+    if not lines and not quiet:
+        lines = [f"decision records available: {found.count} of {scope}"]
+    app.emit(found.to_json(), "\n".join(lines))
+    if not found.available:
+        sys.exit(1)
 
 
 @main.command(

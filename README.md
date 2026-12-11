@@ -119,7 +119,9 @@ ticket or a decision record also answers to its key (`kb show SHOP-ADR-42`), a g
 A **decision record** (`adr`) is written where its project keeps them, in an Odoo, in the
 repository's `docs/adr` or in kb alone, and kb holds a copy of every one: draft, accepted,
 superseded or retired, the last two archived. `kb context` lists the live ones with the other
-knowledge, and a synced copy is read-only.
+knowledge, and a synced copy is read-only. A copy that cannot be read (no source, a sync that
+never ran or keeps failing, a copy older than a day) is said: `kb adr check`, and a line on
+stderr after every read of decision records, so an empty answer is never taken for "no record".
 
 A **glossary term** (`term`) is one entry of a project's domain glossary, the `CONTEXT.md` its
 repository keeps beside the code. `kb sync git` reads the file from the default branch, one
@@ -160,6 +162,7 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | `sources.odoo.<name>.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them, and the project's decision records; one source per Odoo, each bound to a scope |
 | `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records (with a `prefix`) and its glossary as terms (`glossary`, `CONTEXT.md` by default), from the default branch; one source per scope; `kb scope adr NAME PREFIX --git` and `kb scope glossary NAME` write one |
 | `adr.prefixes` | empty | scope to key prefix: `kb add --kind adr` there issues `<prefix>-ADR-<n>`; `kb scope adr NAME PREFIX` writes one |
+| `adr.stale_hours` | `24` | how old a synced copy of decision records may be before `kb adr check` and the reads call it unavailable |
 | `neo4j.tx_log_preallocate` | `false` | `true` restores Neo4j's 256 MiB of empty space per transaction log |
 
 Every key, the Odoo sources and the per-record overrides are in
