@@ -18,7 +18,7 @@ port = 5432
 user = ""                                # your handle: you are role kb_<user> in database kb_<user>
 password_file = "~/.config/kb/pg-auth"   # one line, 0600; kb-setup writes it
 sslmode = "verify-full"                  # TLS, the server's name checked against its certificate
-sslrootcert = "~/.config/kb/server-ca.crt"  # the CA that signed the server's certificate
+sslrootcert = "~/.config/kb/server.crt"  # a copy of the server's certificate, from the admin
 connect_timeout = 5                      # seconds; past them the session goes without memory
 
 [scopes]                                 # name = absolute path; cwd inside -> that scope
@@ -75,8 +75,9 @@ dir = "~/kb-backups"
 `host` and `user` and leaves every other line of the file as it was; `user` is your handle, lower
 case letters, digits and `_`, a letter first, and you are the role `kb_<user>` in the database
 `kb_<user>`. A `host` that is a directory is a unix socket (no TLS); over the network
-`sslmode = "verify-full"` checks the server's name against its certificate, signed by the CA in
-`sslrootcert`. The password the admin handed over is in `password_file`, one line, 0600. When the
+`sslmode = "verify-full"` checks the server against `sslrootcert`, a copy of the server's own
+self-signed certificate the admin hands over with the password, and the name you connect by (the
+server's name or its address) against the names in it. The password the admin handed over is in `password_file`, one line, 0600. When the
 server cannot be reached in `connect_timeout` seconds, every command fails with one line naming the
 server and the reason, and `today`, `next`, `index` and `sync odoo` print it on stderr and exit 0:
 the session goes without memory until the network is back.

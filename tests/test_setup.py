@@ -1,5 +1,5 @@
-"""kb-setup: the [server] table of the config, the password and CA files, the schema on the
-server, the Claude Code plugin."""
+"""kb-setup: the [server] table of the config, the password and the copy of the server's
+certificate, the schema on the server, the Claude Code plugin."""
 
 import json
 import stat
@@ -77,8 +77,12 @@ def test_a_tcp_server_needs_the_ca_certificate(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setenv("KB_CONFIG", str(tmp_path / "config.toml"))
     monkeypatch.setenv("HOME", str(tmp_path))
     result = setup("--host", "kb.example.invalid", "--user", "mark", "--no-claude-plugin", code=1)
-    assert "server-ca.crt: the server's CA certificate" in result.output
+    assert "server.crt: the copy of the server's certificate the admin hands over" in result.output
     assert "--sslrootcert FILE" in result.output
+    junk = tmp_path / "junk.crt"
+    junk.write_text("not a certificate")
+    refused = setup("--sslrootcert", str(junk), "--no-claude-plugin", code=1)
+    assert "is not a PEM certificate" in refused.output
 
 
 def test_setup_connects_writes_the_password_and_bootstraps(

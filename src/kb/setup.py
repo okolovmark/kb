@@ -1,8 +1,9 @@
 """kb-setup: connect this machine's kb to the team server; safe to re-run.
 
 It writes the ``[server]`` table of the config (host, handle), the password the admin handed over
-(0600), the server's CA certificate, then connects as you, puts the schema of your database in
-place or brings it up to this kb's version, and registers the Claude Code plugin. Nothing runs
+(0600) and the copy of the server's certificate that came with it, then connects as you, puts the
+schema of your database in place or brings it up to this kb's version, and registers the Claude
+Code plugin. Nothing runs
 locally: no service, no data directory (docs/install.md).
 """
 
@@ -171,13 +172,21 @@ def ensure_password(cfg: Config, *, password_stdin: bool) -> str:
     return password
 
 
-def install_ca(cfg: Config, source: Path | None) -> str | None:
-    """Copy the server's CA certificate to [server] sslrootcert; a line on what happened."""
+def install_cert(cfg: Config, source: Path | None) -> str | None:
+    """The copy of the server's certificate the admin handed over, to [server] sslrootcert;
+    a line on what happened, with its fingerprint to compare with the admin's. Never fetched
+    from the server: a first connection would trust whatever answered."""
     target = cfg.server.sslrootcert
     if source is not None:
+        pem = source.read_text()
+        try:
+            db.fingerprint(pem)
+        except ValueError as exc:
+            raise click.ClickException(f"{source} is not a PEM certificate") from exc
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
-        return f"{target} (copied from {source})"
+        target.chmod(0o644)
+        return f"{target} (copied from {source}; sha256 {db.fingerprint(pem)})"
     if str(cfg.server.host).startswith("/") or cfg.server.sslmode not in (
         "verify-ca",
         "verify-full",
@@ -185,10 +194,10 @@ def install_ca(cfg: Config, source: Path | None) -> str | None:
         return None
     if not target.exists():
         raise click.ClickException(
-            f"no {target}: the server's CA certificate (kb-server prints where it is on the "
-            "server); pass it with --sslrootcert FILE"
+            f"no {target}: the copy of the server's certificate the admin hands over with your "
+            "password; pass it with --sslrootcert FILE"
         )
-    return str(target)
+    return f"{target} (sha256 {db.fingerprint(target.read_text())})"
 
 
 @click.command(help="Connect kb to the team's PostgreSQL as HANDLE; safe to re-run.")
@@ -198,7 +207,7 @@ def install_ca(cfg: Config, source: Path | None) -> str | None:
 @click.option(
     "--sslrootcert",
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="The server's CA certificate; copied to [server] sslrootcert.",
+    help="The copy of the server's certificate from the admin; copied to [server] sslrootcert.",
 )
 @click.option(
     "--password-stdin", is_flag=True, help="Read the password from stdin instead of asking."
@@ -241,14 +250,14 @@ def main(
         click.echo(f"server:   {db.describe(server) if server.host else '-'}")
         click.echo(f"user:     {db.role_name(server.user) if server.user else '-'}")
         click.echo(f"password: {server.password_file}")
-        click.echo(f"ca:       {server.sslrootcert} (sslmode {server.sslmode})")
+        click.echo(f"cert:     {server.sslrootcert} (sslmode {server.sslmode})")
         if not no_claude_plugin:
             click.echo(f"# claude plugin: {claude_line(home, dry_run=True)}")
         return
     if not server.host or not server.user:
         raise click.UsageError("first run: kb-setup --host HOST --user HANDLE")
     try:
-        ca = install_ca(cfg, sslrootcert)
+        cert = install_cert(cfg, sslrootcert)
         ensure_password(cfg, password_stdin=password_stdin)
         with db.connect(cfg) as conn:
             notes = db.bootstrap_schema(conn)
@@ -264,7 +273,7 @@ def main(
         f"server:   {db.describe(server)}",
         f"database: {db.database_name(server.user)} as {db.role_name(server.user)}",
         f"password: {server.password_file}",
-        *([f"ca:       {ca}"] if ca else []),
+        *([f"cert:     {cert}"] if cert else []),
         f"schema:   version {db.SCHEMA_VERSION}",
         f"records:  {total}   counter: {counter}",
         f"team:     {', '.join(team) or '-'}",

@@ -46,12 +46,12 @@ sudo nix run --accept-flake-config github:numtide/system-manager -- switch --fla
    it.
 
    On activation `kb-postgresql-setup` (as root) makes the system user `postgres`, initialises
-   `/var/lib/kb-postgresql/18` (UTF-8, the builtin `C.UTF-8` collation, data checksums), makes a CA
-   and a server certificate for `names` under `/var/lib/kb-server/tls`, and renders
-   `postgresql.conf`, `pg_hba.conf` and the nftables table into `/var/lib/kb-server`. That
-   directory is root's: PostgreSQL's group reads what PostgreSQL needs (the configuration, the
-   server key, the admin password), and the CA's key is root's alone; `postgres` writes only its
-   data, the backups and `/var/lib/kb-server/check`, and root writes through no link. `kb-firewall`
+   `/var/lib/kb-postgresql/18` (UTF-8, the builtin `C.UTF-8` collation, data checksums), makes a
+   key and a self-signed certificate for `names`, valid about ten years, under
+   `/var/lib/kb-server/tls`, and renders `postgresql.conf`, `pg_hba.conf` and the nftables table
+   into `/var/lib/kb-server`. That directory is root's: PostgreSQL's group reads what PostgreSQL
+   needs (the configuration, the server key, the admin password); `postgres` writes only its data,
+   the backups and `/var/lib/kb-server/check`, and root writes through no link. `kb-firewall`
    loads the table (with `firewall = true`); `kb-postgresql` starts PostgreSQL; `kb-postgresql-roles` makes
    `kb_team` and `kb_admin`. Running `switch` again changes only what changed.
 
@@ -68,20 +68,24 @@ sudo -u postgres psql -h /run/kb-postgresql -c 'SELECT version()'
    network, `sudo ufw allow from 198.51.100.0/24 to any port 5432 proto tcp`. kb's nftables table
    only ever narrows.
 
-6. **Hand out what clients need.** The CA certificate, `/var/lib/kb-server/tls/ca.crt`, is
-   public: every developer gets a copy. The admin password, `sudo cat
-   /var/lib/kb-server/admin-password`, goes to the admin's machine only, as
-   `~/.config/kb/admin-auth` (0600).
+6. **What the admin's machine needs.** A copy of the server's certificate,
+   `/var/lib/kb-server/tls/server.crt`, as `~/.config/kb/server.crt` (it is public: no secret in
+   it), and the admin password, `sudo cat /var/lib/kb-server/admin-password`, as
+   `~/.config/kb/admin-auth` (0600). Both are copied off the box over SSH, never fetched by a
+   client on its first connection, which would trust whatever answered.
 
 ## Rules it enforces
 
-- **TLS only, by password.** Over the network a connection without TLS is refused first
-  (`hostnossl ... reject`), from anywhere; PostgreSQL takes `hostssl` connections with a SCRAM
-  password from `networks` only, and refuses everything else before a password is asked
-  (`pg_hba.conf`); the nftables table drops the port for any other address. Clients check the
-  server's name against its certificate (`verify-full`), so they connect by one of `names`: an
-  address works until a DNS name exists, and adding the name to `names` later makes a new server
-  certificate from the same CA, the clients' `ca.crt` unchanged.
+- **TLS only, by password.** `pg_hba.conf` holds the superuser's `local ... peer` (the admin's
+  work on the box), `local` for everyone else by password, `hostnossl ... reject` from anywhere,
+  and one `hostssl ... scram-sha-256` line per network of `networks`; a connection no line matches
+  is refused. The nftables table drops the port for any other address.
+- **The certificate is self-signed.** Every client holds a copy of it (`[server] sslrootcert`) and
+  connects with `verify-full`: the server must present exactly that certificate, and the name
+  dialled (`[server] host`, the DNS name or the address) must be one of `names`. The admin hands
+  the copy over with the password (`kb admin add-user` prints it, or writes it with `--cert-out`,
+  with its SHA-256 to read out); `kb-setup` takes it from the developer and prints the same
+  SHA-256.
 - **Roles.** `kb_<handle>` owns `kb_<handle>` and writes it; through `kb_team` it reads every other
   kb database, never their personal records (row-level security), and writes nothing there: no
   table, no temporary table, no schema, no large object (`kb-postgresql-roles` revokes the
@@ -95,16 +99,16 @@ From the admin's machine, with kb installed and the admin password in
 `~/.config/kb/admin-auth`:
 
 ```sh
-cp ca.crt ~/.config/kb/server-ca.crt
 kb admin --host kb.example.invalid add-user alex      # the admin's own kb first; --host until kb-setup ran
 kb-setup --host kb.example.invalid --user alex        # the password add-user printed
-kb admin add-user ivan                                # prints ivan's password once
+kb admin add-user ivan --cert-out ivan.crt            # ivan's password once, and the copy to hand over
 kb admin users
 kb admin remove-user ivan                             # no login any more; kb_ivan stays, read-only
 ```
 
-A new developer gets their handle, the password (in person) and `ca.crt`, then runs `kb-setup`
-and `kb migrate neo4j` ([install.md](install.md), [migration.md](migration.md)).
+A new developer gets their handle, the password and the certificate copy, in person, then runs
+`kb-setup --host ... --user ivan --sslrootcert ivan.crt` (the SHA-256 it prints is the one
+add-user printed) and `kb migrate neo4j` ([install.md](install.md), [migration.md](migration.md)).
 
 ## Every night, every five minutes
 
@@ -166,7 +170,16 @@ lines for `postgres`, `kb_admin` and `kb_team` already exist and only warn), the
 ## Changing it
 
 - **`server.toml`**: `sudo systemctl restart kb-postgresql-setup kb-firewall && sudo systemctl reload
-  kb-postgresql`. A new name makes a new server certificate from the same CA: clients keep theirs.
+  kb-postgresql`. A change of `names` makes a new certificate: see below.
+- **The certificate** (a new name in `names`, a key to retire, or `kb-check` saying the end is near,
+  some ten years on). Every client then needs the new copy, so plan it:
+  1. `sudo kb-server renew-cert` (or change `names` and restart `kb-postgresql-setup`): a new key
+     and certificate, its SHA-256 printed.
+  2. `sudo systemctl reload kb-postgresql`: PostgreSQL presents the new one at once, and every
+     client still holding the old copy fails with `certificate verify failed` until step 3.
+  3. Copy `/var/lib/kb-server/tls/server.crt` to every developer, in person or over a channel you
+     trust, with its SHA-256; each runs `kb-setup --sslrootcert server.crt`, which prints it.
+     The admin's own copy goes to `~/.config/kb/server.crt` the same way.
 - **kb or PostgreSQL**: `nix flake update` in `server/`, then `switch` again. A new PostgreSQL major
   version needs `pg_upgrade`, by hand.
 - **Taking it away**: `sudo nix run github:numtide/system-manager -- deactivate` stops and removes

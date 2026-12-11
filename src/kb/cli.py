@@ -3593,9 +3593,14 @@ def admin_connection(app: App) -> psycopg.Connection[Any]:
     "team's read access in place. Prints the password once: hand it over in person.",
 )
 @click.argument("handle")
+@click.option(
+    "--cert-out",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Also write the copy of the server's certificate to FILE, to hand over.",
+)
 @json_option
 @pass_app
-def admin_add_user(app: App, handle: str) -> None:
+def admin_add_user(app: App, handle: str, cert_out: Path | None) -> None:
     server = admin_server(app)
 
     def connect_as(user: str, dbname: str, password: str) -> psycopg.Connection[Any]:
@@ -3608,14 +3613,30 @@ def admin_add_user(app: App, handle: str) -> None:
         with admin_connection(app) as conn:
             made = admin.add_user(conn, handle, connect_as=connect_as)
     host = server.host
+    # the admin's own copy, which the TLS of this very connection was checked against
+    cert = server.sslrootcert if not str(host).startswith("/") else None
+    pem = cert.read_text() if cert is not None and cert.exists() else None
+    if pem is not None and cert_out is not None:
+        with cli_errors():
+            cert_out.write_text(pem)
     lines = [
         f"role:      {made.role} (in {db.TEAM_ROLE}: reads every other kb, writes only its own)",
         f"database:  {made.database}",
         f"password:  {made.password}",
+        *(
+            [
+                f"cert:      {cert_out or cert} (sha256 {db.fingerprint(pem)})",
+            ]
+            if pem
+            else []
+        ),
         "",
-        "Hand the password over in person; it is stored nowhere. On their machine:",
-        f"  kb-setup --host {host} --user {handle}   (asks for the password)",
+        "Hand the password over in person, with the copy of the server's certificate; the "
+        "password is stored nowhere. On their machine:",
+        f"  kb-setup --host {host} --user {handle} --sslrootcert server.crt",
+        "  (it asks for the password; the copy's sha256 it prints is the one above)",
         *(f"note: {n}" for n in made.notes),
+        *(["", pem.rstrip()] if pem and cert_out is None else []),
     ]
     app.emit(
         {
@@ -3623,6 +3644,8 @@ def admin_add_user(app: App, handle: str) -> None:
             "role": made.role,
             "database": made.database,
             "password": made.password,
+            "certificate": pem,
+            "certificate_sha256": db.fingerprint(pem) if pem else None,
             "notes": made.notes,
         },
         "\n".join(lines),

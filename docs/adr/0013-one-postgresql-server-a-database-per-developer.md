@@ -93,14 +93,16 @@ that replacement, not with a syntax error. `kb graph` is a recursive query over 
 `kb search --team` asks every kb you may read and merges them by reciprocal rank (60).
 
 **The client connects; nothing runs locally.** `kb-setup --host HOST --user HANDLE` writes the
-config's `[server]` table, the password (0600) and the server's CA certificate, and puts the schema
-in place; TLS checks the server's name (`verify-full`). With the server out of reach the session
+config's `[server]` table, the password (0600) and the copy of the server's certificate, and puts
+the schema in place; TLS checks the server against that copy and the name dialled
+(`verify-full`). With the server out of reach the session
 goes without memory, as with a dead Neo4j before: no offline copy, no sync. `kb backup` and
 `kb restore` are `pg_dump` and `pg_restore` of your own database, the restore in one transaction.
 
 **The server is set up with Nix on a plain Linux box.** `server/` is a system-manager
 configuration: PostgreSQL 18 as a unit, and `kb-server` (from the kb package) for the rest:
-`init` (the system user, `initdb`, a CA and a server certificate for the configured names,
+`init` (the system user, `initdb`, a self-signed server certificate for the configured names,
+valid about ten years, which every client holds a copy of, handed over with the password,
 `postgresql.conf`, a `pg_hba.conf` that takes TLS with a password from the configured networks
 and refuses everything else, an nftables table for PostgreSQL's port), `roles`, `backup` (every kb
 database and the roles, nightly, kept 14 days) and `check` (PostgreSQL answers, disk, the last

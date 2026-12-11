@@ -6,20 +6,21 @@ server itself is set up once, by whoever runs it: [server.md](server.md). Back t
 
 ## Install
 
-You need three things from the server's admin: your handle (lower case, say `ivan`), the password
-`kb admin add-user ivan` printed, handed over in person, and the server's CA certificate (`ca.crt`,
-public, from the server).
+You need three things from the server's admin, handed over in person: your handle (lower case,
+say `ivan`), the password `kb admin add-user ivan` printed, and a copy of the server's certificate
+(`server.crt`, public, with its SHA-256 to compare).
 
 ```sh
 nix profile install github:okolovmark/kb
-kb-setup --host kb.example.invalid --user ivan --sslrootcert ~/Downloads/ca.crt   # asks for the password
+kb-setup --host kb.example.invalid --user ivan --sslrootcert ~/Downloads/server.crt   # asks for the password
 kb status
 ```
 
 `kb-setup` is idempotent and safe to re-run with no arguments. It writes the `[server]` table of
 the config (every other line of the file stays as it was), the password to
-`~/.config/kb/pg-auth` (0600, asked once, `--password-stdin` reads it from stdin), the CA to
-`~/.config/kb/server-ca.crt`, then connects as `kb_ivan` and puts the schema of the database
+`~/.config/kb/pg-auth` (0600, asked once, `--password-stdin` reads it from stdin), the
+certificate copy to `~/.config/kb/server.crt` (printing its SHA-256: the one the admin read out),
+then connects as `kb_ivan` and puts the schema of the database
 `kb_ivan` in place, or brings it up to this kb's version. Nothing runs on your machine: no service,
 no data directory. `--dry-run [--home DIR]` prints what it would write and touches nothing.
 
@@ -27,7 +28,7 @@ no data directory. `--dry-run [--home DIR]` prints what it would write and touch
 | --- | --- |
 | `~/.config/kb/config.toml` | the config; `[server] host`, `user` (and `port` when given) written by kb-setup ([configuration.md](configuration.md)) |
 | `~/.config/kb/pg-auth` | your password, one line, 0600 |
-| `~/.config/kb/server-ca.crt` | the CA that signed the server's certificate; TLS checks the server's name against it (`verify-full`) |
+| `~/.config/kb/server.crt` | a copy of the server's self-signed certificate; TLS checks the server and the name you connect by against it (`verify-full`); never fetched from the server |
 | `~/.claude/settings.json` | the kb plugin on `CLAUDE_CODE_PLUGIN_DIRS` (below) |
 
 The server checks everything else: your role may write only your own database, every other

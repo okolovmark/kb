@@ -18,7 +18,7 @@ first install and are gone; a kb from before 2026-12 still has them.
 
 ```sh
 nix profile upgrade kb --refresh
-kb-setup --host <server> --user <you> --sslrootcert ca.crt
+kb-setup --host <server> --user <you> --sslrootcert server.crt
 ```
 
 The old `neo4j-kb.service` keeps running: the new kb neither stops nor removes it, and `kb-setup`

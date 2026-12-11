@@ -57,13 +57,13 @@ own, and the database lets nobody else write it.
 
 ```sh
 nix profile install github:okolovmark/kb
-kb-setup --host kb.example.invalid --user ivan --sslrootcert ca.crt   # asks for the password
+kb-setup --host kb.example.invalid --user ivan --sslrootcert server.crt   # asks for the password
 kb status
 ```
 
-The server's admin gives you a handle, a password and the server's CA certificate (`kb admin
-add-user`, [docs/server.md](docs/server.md)). `kb-setup` is idempotent and safe to re-run. It
-writes the `[server]` table of `~/.config/kb/config.toml`, the password and the CA beside it,
+The server's admin gives you, in person, a handle, a password and a copy of the server's
+certificate (`kb admin add-user`, [docs/server.md](docs/server.md)). `kb-setup` is idempotent and safe to re-run. It
+writes the `[server]` table of `~/.config/kb/config.toml`, the password and the certificate beside it,
 connects as you over TLS and puts the schema of your database in place, plus the kb plugin on
 `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json` when Claude Code is installed (a standup
 pane and a session journal; `--no-claude-plugin` skips it). `kb status` exits non-zero whenever

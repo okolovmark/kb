@@ -7,8 +7,10 @@ reads through the group role ``kb_team``: SELECT only, and the policies below hi
 """
 
 import datetime as dt
+import hashlib
 import json
 import re
+import ssl
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -146,6 +148,13 @@ def describe(server: Server) -> str:
     """``host:port`` or the socket directory."""
     host = str(server.host)
     return host if host.startswith("/") else f"{host}:{server.port}"
+
+
+def fingerprint(pem: str) -> str:
+    """The SHA-256 of a PEM certificate, as openssl prints it (``AB:CD:...``): what the admin
+    and the developer read out to each other to know the copy is the server's."""
+    digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper()
+    return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
 
 
 def first_line(exc: BaseException) -> str:

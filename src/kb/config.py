@@ -20,7 +20,7 @@ port = 5432
 user = ""                                # your handle: you are role kb_<user> in database kb_<user>
 password_file = "~/.config/kb/pg-auth"   # one line, 0600; kb-setup writes it
 sslmode = "verify-full"                  # TLS, the server's name checked against its certificate
-sslrootcert = "~/.config/kb/server-ca.crt"  # the CA that signed the server's certificate
+sslrootcert = "~/.config/kb/server.crt"  # a copy of the server's certificate, from the admin
 connect_timeout = 5                      # seconds; past them the session goes without memory
 
 [scopes]                                 # name = absolute path; cwd inside -> that scope

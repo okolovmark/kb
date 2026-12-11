@@ -40,10 +40,8 @@ from kb import admin, db
 CONFIG_PATH = Path("/etc/kb-server/server.toml")
 HEADER = "# Rendered by kb-server init from {config}; edits here are overwritten.\n"
 NFT_TABLE = "kb_server"
-CA_DAYS = 3650
-CERT_DAYS = 825
-# a certificate this close to its end is made again by init
-RENEW_DAYS = 30
+# the server's self-signed certificate: about ten years, renewed by hand (docs/server.md)
+CERT_DAYS = 3650
 ALERT_TIMEOUT = 10
 SUBJECT_MAX = 120
 DAY = 86400
@@ -227,17 +225,16 @@ def render_conf(cfg: ServerConfig, source: Path) -> str:
 
 
 def render_hba(cfg: ServerConfig, source: Path) -> str:
-    """pg_hba.conf: the superuser by peer on the socket, everyone else by password; over the
-    network a connection without TLS refused first, from anywhere, then TLS with a password from
-    the configured networks only, everything else refused."""
+    """pg_hba.conf: the superuser by peer on the socket (the admin's work on the box), everyone
+    else by password; over the network a connection without TLS refused, from anywhere, and TLS
+    with a password from the configured networks only. A connection no line matches is refused
+    by PostgreSQL itself."""
     rows = [
         ("local", "all", cfg.superuser, "", "peer"),
         ("local", "all", "all", "", "scram-sha-256"),
         ("hostnossl", "all", "all", "0.0.0.0/0", "reject"),
         ("hostnossl", "all", "all", "::/0", "reject"),
         *(("hostssl", "all", "all", net, "scram-sha-256") for net in cfg.networks),
-        ("host", "all", "all", "0.0.0.0/0", "reject"),
-        ("host", "all", "all", "::/0", "reject"),
     ]
     body = "\n".join(f"{t:<9} {d:<4} {u:<10} {a:<20} {m}".rstrip() for t, d, u, a, m in rows)
     return HEADER.format(config=source) + body + "\n"
@@ -299,50 +296,47 @@ def expires_within(cert: Path, days: int) -> bool:
     return result.returncode != 0
 
 
-def ensure_tls(cfg: ServerConfig) -> list[str]:
-    """The CA (once), and a server certificate for *names* (again when the names change or
-    its end is near). The CA's key is root's alone; the server's key root's and readable by the
-    database user's group (0640, which PostgreSQL takes from a root-owned key; 0600 when the
-    files are not root's)."""
+def make_cert(cfg: ServerConfig) -> str:
+    """A new key and a self-signed certificate for *names*, CERT_DAYS long. The certificate is
+    its own trust anchor: a client's sslrootcert is a copy of it (docs/server.md)."""
+    tls = cfg.tls_dir
+    crt, key = tls / "server.crt", tls / "server.key"
+    wanted = san(cfg.names)
+    new_key, new_crt = tls / ".server.key.new", tls / ".server.crt.new"
+    for stale in (new_key, new_crt):
+        stale.unlink(missing_ok=True)
+    run([
+        tool("openssl"), "req", "-x509", "-new", "-nodes", "-newkey", "ec",
+        "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-keyout", str(new_key), "-out", str(new_crt), "-days", str(CERT_DAYS),
+        "-subj", f"/CN={cfg.names[0]}", "-set_serial", str(secrets.randbits(63)),
+        "-addext", f"subjectAltName={wanted}",
+        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-addext", "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
+        "-addext", "extendedKeyUsage=serverAuth",
+    ])  # fmt: skip
+    # the pair replaces the old one only once both files are whole
+    new_key.replace(key)
+    new_crt.replace(crt)
+    return wanted
+
+
+def ensure_tls(cfg: ServerConfig, *, renew: bool = False) -> list[str]:
+    """The server's key and self-signed certificate: made when absent, when *names* changed, or
+    on *renew*; never on their own when the end nears (a new certificate is a new copy for every
+    client: kb-check warns instead). The key is root's and readable by the database user's
+    group (0640, which PostgreSQL takes from a root-owned key; 0600 when not root's)."""
     done: list[str] = []
     tls = cfg.tls_dir
     make_dir(cfg, tls, 0o750, group_read=True)
-    openssl = tool("openssl")
-    ca_key, ca_crt = tls / "ca.key", tls / "ca.crt"
-    if not ca_crt.exists():
-        run([
-            openssl, "req", "-x509", "-new", "-nodes", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", str(ca_key), "-out", str(ca_crt),
-            "-days", str(CA_DAYS), "-subj", "/CN=kb team server CA",
-            "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
-        ])  # fmt: skip
-        done.append(f"made the CA {ca_crt} (clients: kb-setup --sslrootcert)")
     crt, key = tls / "server.crt", tls / "server.key"
-    wanted = san(cfg.names)
-    if cert_names(crt) != wanted or expires_within(crt, RENEW_DAYS):
-        csr = tls / "server.csr"
-        ext = tls / "server.ext"
-        ext.write_text(
-            f"subjectAltName={wanted}\nbasicConstraints=CA:FALSE\n"
-            "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+    if renew or not key.exists() or cert_names(crt) != san(cfg.names):
+        wanted = make_cert(cfg)
+        done.append(
+            f"made the server certificate for {wanted}, {CERT_DAYS} days: every client needs "
+            f"this copy of {crt} (kb-setup --sslrootcert)"
         )
-        run([
-            openssl, "req", "-new", "-nodes", "-newkey", "ec",
-            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", str(key), "-out", str(csr),
-            "-subj", f"/CN={cfg.names[0]}",
-        ])  # fmt: skip
-        run([
-            openssl, "x509", "-req", "-in", str(csr), "-CA", str(ca_crt), "-CAkey", str(ca_key),
-            "-set_serial", str(secrets.randbits(63)), "-out", str(crt), "-days", str(CERT_DAYS),
-            "-extfile", str(ext),
-        ])  # fmt: skip
-        csr.unlink()
-        ext.unlink()
-        done.append(f"made the server certificate for {wanted}")
-    settle(cfg, ca_key, 0o600, group_read=False)
     settle(cfg, key, 0o640 if is_root() else 0o600, group_read=True)
-    settle(cfg, ca_crt, 0o644, group_read=False)
     settle(cfg, crt, 0o644, group_read=False)
     return done
 
@@ -586,7 +580,8 @@ def problems(cfg: ServerConfig, now: float | None = None) -> list[str]:
     crt = cfg.tls_dir / "server.crt"
     if crt.exists() and expires_within(crt, cfg.cert_warn_days):
         found.append(
-            f"the server certificate ends within {cfg.cert_warn_days} days: kb-server init"
+            f"the server certificate ends within {cfg.cert_warn_days} days: kb-server "
+            "renew-cert, then every client takes the new copy (docs/server.md)"
         )
     return found
 
@@ -715,6 +710,17 @@ def init_cmd(ctx: click.Context) -> None:
 def firewall_cmd(ctx: click.Context, off: bool) -> None:
     cfg = _config(ctx)
     click.echo(_guard(lambda: firewall(cfg, on=not off)))
+
+
+@main.command(
+    "renew-cert",
+    help="A new key and self-signed certificate for names; PostgreSQL reloads it, and every "
+    "client needs the new copy (docs/server.md).",
+)
+@click.pass_context
+def renew_cert_cmd(ctx: click.Context) -> None:
+    cfg = _config(ctx)
+    click.echo("\n".join(_guard(lambda: ensure_tls(cfg, renew=True))))
 
 
 @main.command("roles", help="kb_team and kb_admin, once PostgreSQL answers; safe to re-run.")

@@ -17,7 +17,7 @@ def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
     assert cfg.server.user == ""
     assert cfg.server.password_file == tmp_path / ".config" / "kb" / "pg-auth"
     assert cfg.server.sslmode == "verify-full"
-    assert cfg.server.sslrootcert == tmp_path / ".config" / "kb" / "server-ca.crt"
+    assert cfg.server.sslrootcert == tmp_path / ".config" / "kb" / "server.crt"
     assert cfg.server.connect_timeout == 5
     assert cfg.legacy_neo4j == {}
     assert cfg.scopes == {}

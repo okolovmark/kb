@@ -121,7 +121,7 @@ class Box:
             "dbname": "postgres",
             "password": password,
             "sslmode": "verify-full",
-            "sslrootcert": str(self.cfg.tls_dir / "ca.crt"),
+            "sslrootcert": str(self.cfg.tls_dir / "server.crt"),
             "connect_timeout": 5,
             "autocommit": True,
         } | extra
@@ -134,7 +134,7 @@ def box(tmp_path: Path, webhook: Webhook) -> Iterator[Box]:
     cfg = server.load_config(config)
     done = server.init(cfg, config)
     assert any(line.startswith("initialised ") for line in done)
-    assert any(line.startswith("made the CA ") for line in done)
+    assert any(line.startswith("made the server certificate for ") for line in done)
     made = Box(config, cfg)
     made.start()
     yield made
@@ -151,23 +151,28 @@ def test_init_is_idempotent_and_renders_the_box(box: Box) -> None:
         "hostnossl all  all        0.0.0.0/0            reject",
         "hostnossl all  all        ::/0                 reject",
     ]
-    assert lines[4] == "hostssl   all  all        127.0.0.1/32         scram-sha-256"
-    assert lines[-1] == "host      all  all        ::/0                 reject"
+    # TLS from the configured networks, and nothing else: no line, no connection
+    assert lines[4:] == ["hostssl   all  all        127.0.0.1/32         scram-sha-256"]
     assert "\nhost     all  all        127.0.0.1" not in hba  # no plain-text network line
     conf = cfg.conf_file.read_text()
     assert "ssl = on" in conf and "password_encryption = 'scram-sha-256'" in conf
     assert f"port = {cfg.port}" in conf
-    for private in ("ca.key", "server.key"):
-        assert oct((cfg.tls_dir / private).stat().st_mode & 0o777) == "0o600"
+    assert oct((cfg.tls_dir / "server.key").stat().st_mode & 0o777) == "0o600"
+    assert sorted(p.name for p in cfg.tls_dir.iterdir()) == ["server.crt", "server.key"]
     assert server.cert_names(cfg.tls_dir / "server.crt") == "DNS:localhost,IP:127.0.0.1"
+    # self-signed, about ten years: the certificate is its own trust anchor
+    assert not server.expires_within(cfg.tls_dir / "server.crt", 9 * 365)
     assert len(db.read_password(cfg.admin_password_file)) == 23
-    # a new name: the certificate is made again, the CA stays
-    ca = (cfg.tls_dir / "ca.crt").read_bytes()
+    # a new name: a new certificate, and a line saying every client needs the copy
+    old = (cfg.tls_dir / "server.crt").read_bytes()
     renamed = server.ServerConfig(**{**cfg.__dict__, "names": ("localhost", "kb.example.invalid")})
-    assert server.init(renamed, box.config) == [
-        "made the server certificate for DNS:localhost,DNS:kb.example.invalid"
-    ]
-    assert (cfg.tls_dir / "ca.crt").read_bytes() == ca
+    (line,) = server.init(renamed, box.config)
+    assert line.startswith("made the server certificate for DNS:localhost,DNS:kb.example.invalid")
+    assert "every client needs this copy" in line
+    assert (cfg.tls_dir / "server.crt").read_bytes() != old
+    # renewing by hand: the same names, a new pair
+    again = CliRunner().invoke(server.main, ["--config", str(box.config), "renew-cert"])
+    assert again.exit_code == 0 and "made the server certificate for" in again.output
 
 
 def test_tls_only_from_the_configured_networks(box: Box) -> None:
@@ -232,6 +237,68 @@ def test_roles_puts_a_restored_database_s_access_back(box: Box) -> None:
         ).fetchone()
     assert row == {"p": False, "t": True}
     assert server.roles(cfg) == []
+
+
+def test_the_certificate_copy_goes_from_add_user_to_kb_setup(
+    box: Box, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The decided flow: the admin, connected over TLS against their copy of the server's
+    certificate, adds a developer; the password and the copy go over in person; kb-setup takes
+    both and connects with verify-full. Nothing is fetched from the server on the way."""
+    from kb.cli import main as kb_main  # noqa: PLC0415
+    from kb.setup import main as setup_main  # noqa: PLC0415
+
+    cfg = box.cfg
+    server.roles(cfg)
+    admin_home = tmp_path / "admin"
+    (admin_home / ".config" / "kb").mkdir(parents=True)
+    admin_copy = admin_home / ".config" / "kb" / "server.crt"
+    admin_copy.write_bytes((cfg.tls_dir / "server.crt").read_bytes())
+    admin_auth = admin_home / ".config" / "kb" / "admin-auth"
+    admin_auth.write_text(db.read_password(cfg.admin_password_file) + "\n")
+    admin_config = admin_home / "config.toml"
+    admin_config.write_text(
+        f'[server]\nhost = "localhost"\nport = {cfg.port}\nsslrootcert = "{admin_copy}"\n'
+    )
+    monkeypatch.setenv("KB_CONFIG", str(admin_config))
+    handed = tmp_path / "for-zed.crt"
+    added = CliRunner().invoke(
+        kb_main,
+        ["--json", "admin", "--password-file", str(admin_auth), "add-user", "zed",
+         "--cert-out", str(handed)],
+    )  # fmt: skip
+    assert added.exit_code == 0, added.output
+    made = json.loads(added.stdout)
+    assert handed.read_text() == admin_copy.read_text() == made["certificate"]
+    assert made["certificate_sha256"] == db.fingerprint(made["certificate"])
+    shown = CliRunner().invoke(kb_main, ["admin", "--password-file", str(admin_auth), "users"])
+    assert "kb_zed" in shown.output
+    # zed's machine: nothing but the handle, the password and the copy
+    zed_home = tmp_path / "zed"
+    zed_home.mkdir()
+    monkeypatch.setenv("HOME", str(zed_home))
+    monkeypatch.setenv("KB_CONFIG", str(zed_home / ".config" / "kb" / "config.toml"))
+    ran = CliRunner().invoke(
+        setup_main,
+        ["--host", "localhost", "--user", "zed", "--port", str(cfg.port), "--sslrootcert",
+         str(handed), "--password-stdin", "--no-claude-plugin"],
+        input=made["password"] + "\n",
+    )  # fmt: skip
+    assert ran.exit_code == 0, ran.output
+    assert f"sha256 {made['certificate_sha256']}" in ran.output
+    assert "database: kb_zed as kb_zed" in ran.output
+    status = CliRunner().invoke(kb_main, ["--json", "status"])
+    assert json.loads(status.stdout)["reachable"] is True
+    # a copy of another certificate is refused at once, by verify-full
+    other = tmp_path / "other"
+    other_cfg = server.ServerConfig(**{**cfg.__dict__, "state_dir": other})
+    server.make_dir(other_cfg, other, 0o750, group_read=True)
+    server.ensure_tls(other_cfg)
+    (zed_home / ".config" / "kb" / "server.crt").write_bytes(
+        (other / "tls" / "server.crt").read_bytes()
+    )
+    refused = CliRunner().invoke(kb_main, ["status"])
+    assert refused.exit_code == 1 and "certificate verify failed" in refused.output
 
 
 def test_the_nightly_backup_holds_every_kb_and_the_roles(box: Box) -> None:
