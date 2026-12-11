@@ -11,10 +11,9 @@ import datetime as dt
 from dataclasses import dataclass, field
 from typing import Any
 
-from neo4j import ManagedTransaction
-
-from kb import records
+from kb import db, records
 from kb.changes import Change
+from kb.db import Tx
 
 # the end of a decision record link the change is reported on: the replaced record of a
 # SUPERSEDES, the amending one of a RELATED
@@ -103,16 +102,17 @@ def meta_name(prefix: str) -> str:
     return f"adr_number:{prefix}"
 
 
-def issue_key(tx: ManagedTransaction, prefix: str) -> str:
+def issue_key(tx: Tx, prefix: str) -> str:
     """The next kb-mode key of *prefix*: one above the highest number a decision record with that
     prefix carries, or the prefix ever issued, so no number is issued twice. The Meta's write
     lock is taken before the records are read: two adds at once queue on it."""
     name = meta_name(prefix)
-    tx.run("MERGE (m:Meta {name: $name}) SET m.value = coalesce(m.value, 0)", name=name)
+    db.lock_meta(tx, name)
     issued = int((records.get_meta(tx, name) or {}).get("value") or 0)
-    rows = tx.run(
-        "MATCH (r:Record:Adr) WHERE r.external_id STARTS WITH $start RETURN r.external_id AS key",
-        start=f"{prefix}-ADR-",
+    rows = tx.all(
+        "SELECT external_id AS key FROM records WHERE kind = 'adr' "
+        "AND starts_with(external_id, %(start)s)",
+        {"start": f"{prefix}-ADR-"},
     )
     highest = 0
     for row in rows:
@@ -145,18 +145,18 @@ def state_changes(
 # --- the syncs --------------------------------------------------------------------------
 
 
-def synced(tx: ManagedTransaction, scope: str, source: str) -> list[records.Record]:
+def synced(tx: Tx, scope: str, source: str) -> list[records.Record]:
     """The decision records one source holds in one scope."""
-    rows = tx.run(
-        "MATCH (r:Record:Adr {source: $source, scope: $scope}) RETURN r ORDER BY r.id",
-        source=source,
-        scope=scope,
+    rows = tx.all(
+        "SELECT * FROM records WHERE kind = 'adr' AND source = %(source)s AND scope = %(scope)s "
+        "ORDER BY id",
+        {"source": source, "scope": scope},
     )
-    return [records.Record.from_node(row["r"]) for row in rows]
+    return [records.Record.from_row(row) for row in rows]
 
 
 def upsert(
-    tx: ManagedTransaction,
+    tx: Tx,
     rows: list[Row],
     *,
     scope: str,
@@ -221,7 +221,7 @@ def upsert(
 
 
 def _create(
-    tx: ManagedTransaction,
+    tx: Tx,
     row: Row,
     *,
     scope: str,
@@ -299,7 +299,7 @@ def tag_changes(current: records.Record, areas: list[str]) -> dict[str, Any]:
 
 
 def _apply(
-    tx: ManagedTransaction,
+    tx: Tx,
     current: records.Record,
     row: Row,
     changed: dict[str, Any],
@@ -315,7 +315,7 @@ def _apply(
     shown = _shown(changed)
     if not shown and not links:
         if changed:
-            tx.run("MATCH (r:Record {id: $id}) SET r += $props", id=current.id, props=changed)
+            records.update(tx, current.id, changed)
         return
     payload: dict[str, Any] = {"changed": shown + (["links"] if links else [])}
     if links:
@@ -336,7 +336,7 @@ def _apply(
 
 
 def _links(
-    tx: ManagedTransaction,
+    tx: Tx,
     rows: list[Row],
     by_key: dict[str, records.Record],
     *,

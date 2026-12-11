@@ -1,6 +1,6 @@
 import type { KbNotice, KbTask, KbToday } from '../types'
 
-// `kb --json today`; null when the output is not the standup (kb missing, Neo4j down)
+// `kb --json today`; null when the output is not the standup (kb missing, the server unreachable)
 export function parseToday(stdout: string): KbToday | null {
   let raw: unknown
   try {

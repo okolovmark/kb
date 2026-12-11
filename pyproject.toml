@@ -1,10 +1,12 @@
 [project]
 name = "kb"
 version = "0.1.0"
-description = "Personal knowledge graph and todo on Neo4j"
+description = "Personal knowledge graph and todo on PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "psycopg[binary]",
+    # read once by kb migrate neo4j, the move from the local Neo4j store (docs/migration.md)
     "neo4j",
     "click",
     "python-dateutil",
@@ -58,8 +60,9 @@ select = [
 ]
 ignore = [
     "PLR0913",   # many arguments: click commands
-    "S603", "S607",  # subprocess without shell, systemctl/neo4j-admin by name
+    "S603", "S607",  # subprocess without shell, pg_dump/openssl/git by name
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "PLR2004", "ARG001", "S105", "S106", "S107"]  # asserts, magic numbers, fixture args, fake passwords
+# asserts, magic numbers, fixture args, fake passwords, SQL the tests write by hand
+"tests/*" = ["S101", "PLR2004", "ARG001", "S105", "S106", "S107", "S608"]

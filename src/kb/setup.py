@@ -1,168 +1,69 @@
-"""kb-setup: idempotent installer for the neo4j-kb user service, config, auth and schema."""
+"""kb-setup: connect this machine's kb to the team server; safe to re-run.
+
+It writes the ``[server]`` table of the config (host, handle), the password the admin handed over
+(0600), the server's CA certificate, then connects as you, puts the schema of your database in
+place or brings it up to this kb's version, and registers the Claude Code plugin. Nothing runs
+locally: no service, no data directory (docs/install.md).
+"""
 
 import json
 import os
-import secrets
+import re
 import shutil
-import subprocess
+import sys
 from pathlib import Path
 
 import click
-from neo4j.exceptions import DriverError, Neo4jError
+import psycopg
 
-from kb.config import Config, ConfigError, load, render_default
-from kb.db import BOLT_HOST, bootstrap_schema, connect, counter_value, read_auth
-from kb.paths import LOG_CONFIGS, UNIT_NAME, Paths, neo4j_package, neo4j_version
-from kb.runner import Runner, SubprocessRunner, format_process_error
-from kb.service import neo4j_admin, private_mkdir, systemctl, unit_state, wait_until_ready
-
-CONF_HEADER = (
-    "# Rendered by kb-setup from config.toml; edits here are overwritten on the next run.\n"
-)
-RUNNING_STATES = frozenset({"active", "activating"})
+from kb import db
+from kb.config import Config, ConfigError, config_path, load, render_default
 
 # The Claude Code plugin the package ships, and where Claude Code reads plugin folders from: the
 # env block of the user's settings (never a project's), a path list.
 PLUGIN_ENV = "CLAUDE_CODE_PLUGIN_DIRS"
 PLUGIN_TAIL = "share/kb/claude-plugin"
 PROFILE_PLUGIN = "~/.nix-profile/" + PLUGIN_TAIL
+# the user unit of the Neo4j store kb ran on before (docs/migration.md)
+OLD_UNIT = Path(".config/systemd/user/neo4j-kb.service")
+SECTION = re.compile(r"^\[server\]\s*(#.*)?$", re.MULTILINE)
+NEXT_SECTION = re.compile(r"^\[", re.MULTILINE)
 
 
-def package_conf_dir(pkg: Path) -> Path:
-    """``<pkg>/share/neo4j/conf``."""
-    return pkg / "share" / "neo4j" / "conf"
+def toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
 
 
-def package_default_conf(pkg: Path) -> str:
-    """The package's ``neo4j.conf`` text."""
-    return (package_conf_dir(pkg) / "neo4j.conf").read_text()
+def set_server_keys(text: str, values: dict[str, str | int]) -> str:
+    """*text* (a config file) with the ``[server]`` keys of *values* set, every other line kept:
+    an existing key's line is replaced, a missing one added under the table, a missing table
+    appended."""
+    rendered = {k: toml_string(v) if isinstance(v, str) else str(v) for k, v in values.items()}
+    found = SECTION.search(text)
+    if found is None:
+        body = "".join(f"{k} = {v}\n" for k, v in rendered.items())
+        return text.rstrip("\n") + ("\n\n" if text.strip() else "") + f"[server]\n{body}"
+    start = found.end()
+    nxt = NEXT_SECTION.search(text, start)
+    end = nxt.start() if nxt else len(text)
+    table = text[start:end]
+    for key, value in rendered.items():
+        line = re.compile(rf"^{re.escape(key)}\s*=.*$", re.MULTILINE)
+        if line.search(table):
+            table = line.sub(f"{key} = {value}", table, count=1)
+        else:
+            # right under the table's header line
+            table = f"\n{key} = {value}" + table
+    return text[:start] + table + text[end:]
 
 
-def conf_settings(cfg: Config, paths: Paths, *, auth_enabled: bool = True) -> dict[str, str]:
-    """The neo4j.conf keys kb owns: listen addresses, writable directories, memory, auth."""
-    neo = cfg.neo4j
-    return {
-        "server.default_listen_address": BOLT_HOST,
-        "server.bolt.listen_address": f"{BOLT_HOST}:{neo.bolt_port}",
-        "server.http.listen_address": f"{BOLT_HOST}:{neo.http_port}",
-        "server.https.enabled": "false",
-        "server.directories.data": str(paths.data_dir),
-        "server.directories.logs": str(paths.logs_dir),
-        "server.directories.run": str(paths.run_dir),
-        "server.directories.import": str(paths.import_dir),
-        "server.directories.plugins": str(paths.plugins_dir),
-        "server.directories.transaction.logs.root": str(paths.tx_logs_dir),
-        "server.memory.heap.initial_size": neo.heap_max,
-        "server.memory.heap.max_size": neo.heap_max,
-        "server.memory.pagecache.size": neo.pagecache,
-        # Neo4j preallocates 258 MB per log: half a gigabyte of empty files beside a 2.5 MB graph
-        "db.tx_log.preallocate": "true" if neo.tx_log_preallocate else "false",
-        "dbms.security.auth_enabled": "true" if auth_enabled else "false",
-        "dbms.usage_report.enabled": "false",
-        # LAN UDP broadcast for Neo4j's fleet manager; pointless for a 127.0.0.1-only DB
-        "server.fleet_discovery.enabled": "false",
-    }
-
-
-def render_conf(settings: dict[str, str], base_conf: str) -> str:
-    """Package settings minus the keys in *settings*, then kb's keys, under a do-not-edit header."""
-    # Package neo4j.conf as the version-matched baseline, our keys override; why the
-    # writable directories move out of the store: docs/adr/0001.
-    inherited = [
-        line
-        for line in base_conf.splitlines()
-        if _is_setting(line) and line.split("=", 1)[0].strip() not in settings
-    ]
-    ours = [f"{key}={value}" for key, value in settings.items()]
-    return CONF_HEADER + "\n".join(inherited) + "\n\n" + "\n".join(ours) + "\n"
-
-
-def _is_setting(line: str) -> bool:
-    stripped = line.strip()
-    return bool(stripped) and not stripped.startswith("#") and "=" in stripped
-
-
-def render_unit(pkg: Path, paths: Paths) -> str:
-    """The neo4j-kb.service text for *pkg* and *paths*."""
-    return f"""\
-[Unit]
-Description=Neo4j for kb
-
-[Service]
-Type=simple
-# Only the conf dir is redirected; NEO4J_HOME stays the store path (docs/adr/0001)
-Environment=NEO4J_CONF={paths.conf_dir}
-ExecStart={pkg}/bin/neo4j console
-Restart=on-failure
-RestartSec=5
-# a stop during boot ends the bootloader with 143 (SIGTERM); not a failure
-SuccessExitStatus=143
-# Neo4j warns below 40000 open files
-LimitNOFILE=60000
-StandardOutput=journal
-
-[Install]
-WantedBy=default.target
-"""
-
-
-def write_if_changed(path: Path, text: str) -> bool:
-    """Write *text* to *path* unless it already holds it; True when written."""
-    if path.exists() and path.read_text() == text:
-        return False
+def write_private(path: Path, text: str) -> None:
+    """*text* into *path*, 0600 from the first byte."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-    return True
-
-
-def copy_log_configs(pkg: Path, paths: Paths) -> bool:
-    """Package server-logs.xml / user-logs.xml into our conf dir; True when any changed."""
-    changed = False
-    for name in LOG_CONFIGS:
-        text = (package_conf_dir(pkg) / name).read_text()
-        changed = write_if_changed(paths.conf_dir / name, text) or changed
-    return changed
-
-
-def ensure_auth(paths: Paths) -> tuple[str, bool]:
-    """Existing password, or a new one written 0600; returns (password, generated)."""
-    existing = read_auth(paths.auth_file)
-    if existing:
-        return existing[1], False
-    # hex: no leading '-' that neo4j-admin would parse as an option
-    password = secrets.token_hex(24)
-    paths.auth_file.parent.mkdir(parents=True, exist_ok=True)
-    # 0600 from the first byte, and O_EXCL so a concurrent run cannot clobber it
-    fd = os.open(paths.auth_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as fh:
-        fh.write(f"neo4j:{password}\n")
-    return password, True
-
-
-def data_is_fresh(paths: Paths) -> bool:
-    """set-initial-password only works before the first server start creates databases/."""
-    return not (paths.data_dir / "databases").exists()
-
-
-def make_dirs(paths: Paths) -> None:
-    """Create the data root and every neo4j directory; new ones get 0700."""
-    for directory in (paths.root, paths.neo4j_root, *paths.neo4j_dirs):
-        private_mkdir(directory)
-
-
-def register_gc_root(runner: Runner, paths: Paths, pkg: Path, nix_store: str | None) -> None:
-    """Indirect GC root so a profile upgrade + garbage collection cannot delete the unit's neo4j."""
-    if nix_store is None:
-        click.echo(
-            "warning: nix-store not on PATH; no GC root for the neo4j package, "
-            "a nix-collect-garbage after a profile upgrade can remove the running server",
-            err=True,
-        )
-        return
-    # nix-store prints the root path on stdout; keep it out of the summary
-    runner.run(
-        (nix_store, "--add-root", str(paths.pkg_root), "--indirect", "-r", str(pkg)), capture=True
-    )
+        fh.write(text)
+    path.chmod(0o600)
 
 
 def claude_plugin_dir(home: Path) -> str | None:
@@ -203,94 +104,106 @@ def register_claude_plugin(home: Path, plugin_dir: str, *, dry_run: bool = False
     return f"{'would add' if dry_run else 'added'} to {PLUGIN_ENV} in {settings}"
 
 
-def install(
-    cfg: Config,
-    paths: Paths,
-    pkg: Path,
-    *,
-    conf: str,
-    unit: str,
-    runner: Runner,
-    nix_store: str | None,
-) -> None:
-    """Write files, set the initial password when fresh, enable the unit, wait, bootstrap schema."""
-    make_dirs(paths)
-    conf_changed = write_if_changed(paths.conf_file, conf)
-    conf_changed = copy_log_configs(pkg, paths) or conf_changed
-    if not paths.config_file.exists():
-        write_if_changed(paths.config_file, render_default())
+def claude_line(home: Path, *, dry_run: bool) -> str:
+    """The summary line for the Claude Code plugin step."""
+    plugin_dir = claude_plugin_dir(home)
+    if plugin_dir is None:
+        return "skipped: this kb package has no Claude Code plugin"
+    try:
+        return f"{plugin_dir}: {register_claude_plugin(home, plugin_dir, dry_run=dry_run)}"
+    except OSError as exc:
+        return f"skipped: {exc}"
 
-    password, generated = ensure_auth(paths)
-    fresh = data_is_fresh(paths)
-    if fresh:
-        neo4j_admin(runner, pkg, paths, "dbms", "set-initial-password", "--", password)
-    elif generated:
-        click.echo(
-            "warning: the data dir is already initialised, the new neo4j-auth password does "
-            "not match the database; reset it in Neo4j Browser or remove the data dir",
-            err=True,
+
+def configure(
+    home: Path, *, host: str | None, user: str | None, port: int | None, dry_run: bool
+) -> tuple[Config, Path, bool]:
+    """The config with [server] host / user / port as given; the file written unless *dry_run*.
+    Returns (config, its path, whether the file changed)."""
+    path = config_path(home)
+    text = path.read_text() if path.exists() else render_default()
+    values: dict[str, str | int] = {}
+    if host is not None:
+        values["host"] = host
+    if user is not None:
+        values["user"] = db.check_handle(user)
+    if port is not None:
+        values["port"] = port
+    new = set_server_keys(text, values) if values else text
+    changed = not path.exists() or new != text
+    if changed and not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(new)
+        cfg = load(path=path, home=home)
+    else:
+        tmp = load(path=path, home=home) if path.exists() and not changed else None
+        cfg = tmp or _load_text(new, home)
+    return cfg, path, changed
+
+
+def _load_text(text: str, home: Path) -> Config:
+    """A config from *text* without writing it (a dry run): through a private temp file."""
+    import tempfile  # noqa: PLC0415 - dry runs only
+
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = Path(tmp) / "config.toml"
+        probe.write_text(text)
+        return load(path=probe, home=home)
+
+
+def ensure_password(cfg: Config, *, password_stdin: bool) -> str:
+    """The password file's password; asked for (or read from stdin) and written 0600 when the
+    file is absent."""
+    path = cfg.server.password_file
+    existing = db.read_password(path)
+    if existing is not None:
+        return existing
+    if password_stdin:
+        password = sys.stdin.readline().strip()
+    else:
+        password = click.prompt(
+            f"password of {db.role_name(cfg.server.user)} (from kb admin add-user)",
+            hide_input=True,
+        ).strip()
+    if not password:
+        raise click.ClickException("no password given")
+    write_private(path, password + "\n")
+    return password
+
+
+def install_ca(cfg: Config, source: Path | None) -> str | None:
+    """Copy the server's CA certificate to [server] sslrootcert; a line on what happened."""
+    target = cfg.server.sslrootcert
+    if source is not None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        return f"{target} (copied from {source})"
+    if str(cfg.server.host).startswith("/") or cfg.server.sslmode not in (
+        "verify-ca",
+        "verify-full",
+    ):
+        return None
+    if not target.exists():
+        raise click.ClickException(
+            f"no {target}: the server's CA certificate (kb-server prints where it is on the "
+            "server); pass it with --sslrootcert FILE"
         )
-
-    was_running = unit_state(runner) in RUNNING_STATES
-    unit_changed = write_if_changed(paths.unit_file, unit)
-    register_gc_root(runner, paths, pkg, nix_store)
-    systemctl(runner, "daemon-reload")
-    systemctl(runner, "enable", "--now", UNIT_NAME)
-    if was_running and (conf_changed or unit_changed):
-        systemctl(runner, "restart", UNIT_NAME)
-
-    wait_until_ready(cfg, paths.auth_file)
-    with connect(cfg, auth_file=paths.auth_file) as driver:
-        recreated = bootstrap_schema(driver)
-        counter = counter_value(driver)
-
-    click.echo(
-        summary(
-            cfg,
-            paths,
-            pkg,
-            unit_state(runner),
-            counter,
-            password_set=fresh,
-            recreated=recreated,
-        )
-    )
+    return str(target)
 
 
-def summary(
-    cfg: Config,
-    paths: Paths,
-    pkg: Path,
-    state: str,
-    counter: int | None,
-    *,
-    password_set: bool,
-    recreated: list[str] | None = None,
-) -> str:
-    """The lines kb-setup prints at the end; a ``schema:`` line when an index was rebuilt."""
-    neo = cfg.neo4j
-    rebuilt = (
-        [f"schema:   rebuilt {', '.join(recreated)} on its new definition"] if recreated else []
-    )
-    return "\n".join(
-        [
-            f"neo4j:    {neo4j_version(pkg)} ({pkg})",
-            f"unit:     {paths.unit_file} [{state}]",
-            f"conf:     {paths.conf_file}",
-            f"data:     {paths.data_dir}",
-            f"config:   {paths.config_file}",
-            f"auth:     {paths.auth_file}" + (" (initial password set)" if password_set else ""),
-            f"bolt:     {BOLT_HOST}:{neo.bolt_port}   http: {BOLT_HOST}:{neo.http_port}",
-            f"counter:  {counter}",
-            *rebuilt,
-        ]
-    )
-
-
-@click.command(help="Install the neo4j-kb user service, config, auth and schema; safe to re-run.")
+@click.command(help="Connect kb to the team's PostgreSQL as HANDLE; safe to re-run.")
+@click.option("--host", help="The server's name or address (a directory: a unix socket).")
+@click.option("--user", "user", metavar="HANDLE", help="Your handle: you are kb_HANDLE.")
+@click.option("--port", type=int, help="Default 5432.")
 @click.option(
-    "--dry-run", is_flag=True, help="Print the rendered unit and neo4j.conf, touch nothing."
+    "--sslrootcert",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="The server's CA certificate; copied to [server] sslrootcert.",
 )
+@click.option(
+    "--password-stdin", is_flag=True, help="Read the password from stdin instead of asking."
+)
+@click.option("--dry-run", is_flag=True, help="Print the config it would write; touch nothing.")
 @click.option(
     "--home",
     type=click.Path(path_type=Path),
@@ -303,56 +216,65 @@ def summary(
     help="Leave ~/.claude/settings.json alone (by default the kb plugin is put on "
     "CLAUDE_CODE_PLUGIN_DIRS).",
 )
-def main(dry_run: bool, home: Path | None, no_claude_plugin: bool) -> None:
-    """``kb-setup`` entry point; --dry-run prints the unit and conf and writes nothing."""
+def main(
+    *,
+    host: str | None,
+    user: str | None,
+    port: int | None,
+    sslrootcert: Path | None,
+    password_stdin: bool,
+    dry_run: bool,
+    home: Path | None,
+    no_claude_plugin: bool,
+) -> None:
+    """``kb-setup`` entry point."""
     if home is not None and not dry_run:
         raise click.UsageError("--home is only valid together with --dry-run")
     home = home or Path.home()
     try:
-        cfg = load(home=home)
-        pkg = neo4j_package()
-    except (ConfigError, RuntimeError) as exc:
+        cfg, path, changed = configure(home, host=host, user=user, port=port, dry_run=dry_run)
+    except (ConfigError, db.DbError) as exc:
         raise click.ClickException(str(exc)) from exc
-    paths = Paths.from_config(cfg, home)
-    conf = render_conf(conf_settings(cfg, paths), package_default_conf(pkg))
-    unit = render_unit(pkg, paths)
+    server = cfg.server
     if dry_run:
-        click.echo(f"# {paths.unit_file}\n{unit}")
-        click.echo(f"# {paths.conf_file}\n{conf}", nl=False)
-        click.echo(f"# copied from {package_conf_dir(pkg)}: {', '.join(LOG_CONFIGS)}")
+        click.echo(f"# {path}{' (would change)' if changed else ''}")
+        click.echo(f"server:   {db.describe(server) if server.host else '-'}")
+        click.echo(f"user:     {db.role_name(server.user) if server.user else '-'}")
+        click.echo(f"password: {server.password_file}")
+        click.echo(f"ca:       {server.sslrootcert} (sslmode {server.sslmode})")
         if not no_claude_plugin:
             click.echo(f"# claude plugin: {claude_line(home, dry_run=True)}")
         return
+    if not server.host or not server.user:
+        raise click.UsageError("first run: kb-setup --host HOST --user HANDLE")
     try:
-        install(
-            cfg,
-            paths,
-            pkg,
-            conf=conf,
-            unit=unit,
-            runner=SubprocessRunner(),
-            nix_store=shutil.which("nix-store"),
+        ca = install_ca(cfg, sslrootcert)
+        ensure_password(cfg, password_stdin=password_stdin)
+        with db.connect(cfg) as conn:
+            notes = db.bootstrap_schema(conn)
+            with db.transaction(conn, read_only=True) as tx:
+                counter = db.counter_value(tx)
+                total = tx.value("SELECT count(*) FROM records")
+                team = [db.handle_of(d) for d in db.team_databases(tx)]
+    except (psycopg.Error, db.DbError, OSError) as exc:
+        message = db.first_line(exc) if isinstance(exc, psycopg.Error) else str(exc)
+        raise click.ClickException(message) from exc
+    lines = [
+        f"config:   {path}{' (written)' if changed else ''}",
+        f"server:   {db.describe(server)}",
+        f"database: {db.database_name(server.user)} as {db.role_name(server.user)}",
+        f"password: {server.password_file}",
+        *([f"ca:       {ca}"] if ca else []),
+        f"schema:   version {db.SCHEMA_VERSION}",
+        f"records:  {total}   counter: {counter}",
+        f"team:     {', '.join(team) or '-'}",
+        *(f"note:     {n}" for n in notes),
+    ]
+    if (home / OLD_UNIT).exists():
+        lines.append(
+            "neo4j:    the old neo4j-kb.service is still installed; once kb migrate neo4j has "
+            "copied it, see docs/migration.md to retire it"
         )
-    except TimeoutError as exc:
-        raise click.ClickException(str(exc)) from exc
-    except subprocess.CalledProcessError as exc:
-        raise click.ClickException(format_process_error(exc)) from exc
-    except (Neo4jError, DriverError) as exc:
-        raise click.ClickException(f"neo4j: {exc}") from exc
-    except FileNotFoundError as exc:
-        raise click.ClickException(f"not found: {exc.filename or exc}") from exc
-    except (ValueError, OSError) as exc:
-        raise click.ClickException(str(exc)) from exc
+    click.echo("\n".join(lines))
     if not no_claude_plugin:
         click.echo(f"claude:   {claude_line(home, dry_run=False)}")
-
-
-def claude_line(home: Path, *, dry_run: bool) -> str:
-    """The summary line for the Claude Code plugin step."""
-    plugin_dir = claude_plugin_dir(home)
-    if plugin_dir is None:
-        return "skipped: this kb package has no Claude Code plugin"
-    try:
-        return f"{plugin_dir}: {register_claude_plugin(home, plugin_dir, dry_run=dry_run)}"
-    except OSError as exc:
-        return f"skipped: {exc}"

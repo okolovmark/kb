@@ -1,3 +1,5 @@
+"""kb status, kb query (SQL), kb backup / restore against the fixture server; version and help."""
+
 import json
 import os
 import subprocess
@@ -6,116 +8,157 @@ from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
-from neo4j import Driver
 
-from kb.cli import App, kb_version, main, parse_params, version_text
-from kb.db import bootstrap_schema
-from kb.paths import UNIT_NAME, neo4j_version
+from conftest import with_area
+from kb import db
+from kb.cli import App, kb_version, main, version_text
 from kb.runner import Call, RecordingRunner
 
 
-@pytest.mark.usefixtures("cli_env")
-def test_query_round_trip(driver: Driver) -> None:
-    runner = CliRunner()
-    created = runner.invoke(
-        main,
-        [
-            "query",
-            "CREATE (p:Probe {name: $name, n: $n, tags: $tags}) RETURN p",
-            "-p",
-            "name=cli-probe",
-            "-p",
-            "n=42",
-            "-p",
-            'tags=["a", "b"]',
-        ],
+def kb(*args: str, code: int = 0, obj: App | None = None):
+    result = CliRunner().invoke(main, with_area(list(args)), obj=obj)
+    assert result.exit_code == code, result.output
+    return result
+
+
+def rows(text: str) -> list[dict]:
+    return [json.loads(line) for line in text.splitlines()]
+
+
+# --- query ------------------------------------------------------------------------------
+
+
+@pytest.mark.usefixtures("kb_env")
+def test_query_reads_and_writes_sql_with_parameters() -> None:
+    first = json.loads(kb("--json", "add", "Probe one", "--kind", "note", "--scope", "proj").stdout)
+    kb("add", "Probe two", "--kind", "note", "--scope", "proj", "--tag", "demo")
+    found = kb(
+        "query",
+        "SELECT id, title, tags, created_at FROM records WHERE title LIKE %(p)s ORDER BY id",
+        "-p",
+        "p=Probe%",
     )
-    assert created.exit_code == 0, created.output
-    row = json.loads(created.stdout.strip())
-    assert row["p"]["labels"] == ["Probe"]
-    assert row["p"]["properties"] == {"name": "cli-probe", "n": 42, "tags": ["a", "b"]}
-    assert "nodes created: 1" in created.stderr
-
-    read = runner.invoke(
-        main,
-        [
-            "query",
-            "MATCH (p:Probe {name: $name}) RETURN p.n AS n, date('2026-09-11') AS d",
-            "-p",
-            "name=cli-probe",
-        ],
+    got = rows(found.stdout)
+    assert [r["title"] for r in got] == ["Probe one", "Probe two"]
+    assert got[0]["id"] == first["id"] and got[1]["tags"] == ["demo"]
+    assert got[0]["created_at"].endswith("+00:00")  # ISO text, UTC
+    assert found.stderr == ""
+    # a write: the rows touched on stderr, nothing on stdout; the search index follows it
+    written = kb(
+        "query",
+        "UPDATE records SET summary = 'zebra crossing' WHERE id = %(i)s",
+        "-p",
+        f"i={first['id']}",
     )
-    assert read.exit_code == 0, read.output
-    lines = [json.loads(line) for line in read.stdout.splitlines()]
-    assert lines == [{"n": 42, "d": "2026-09-11"}]
-    assert read.stderr == ""
+    assert (written.stdout, written.stderr) == ("", "rows: 1\n")
+    hits = json.loads(kb("--json", "search", "zebra").stdout)["hits"]
+    assert [h["id"] for h in hits] == [first["id"]]
+    # JSON parameters, and the numbers and booleans of a row
+    counted = rows(
+        kb(
+            "query", "SELECT count(*) AS n, %(flag)s::bool AS f FROM records", "-p", "flag=true"
+        ).stdout
+    )
+    assert counted == [{"n": 2, "f": True}]
 
-    deleted = runner.invoke(main, ["query", "MATCH (p:Probe) DETACH DELETE p"])
-    assert deleted.exit_code == 0, deleted.output
-    assert deleted.stdout == ""
-    assert "nodes deleted: 1" in deleted.stderr
 
+@pytest.mark.usefixtures("kb_env")
+def test_query_names_the_replacement_for_cypher_and_reports_sql_errors() -> None:
+    for cypher in (
+        "MATCH (r:Record {external_id: $k}) RETURN r.id AS id",
+        "match (r) return r",
+        "RETURN 1",
+        "CREATE (p:Probe)",
+        "OPTIONAL MATCH (a)-[:RELATED]->(b) RETURN b",
+    ):
+        refused = kb("query", cypher, code=1)
+        assert "kb query takes SQL now" in refused.output, cypher
+        assert "kb show REF --field F --json" in refused.output
+    # SQL that starts like Cypher's keywords is SQL: a CTE, a MERGE INTO
+    from kb.cli import looks_like_cypher  # noqa: PLC0415
 
-@pytest.mark.usefixtures("cli_env")
-def test_query_reports_cypher_errors(driver: Driver) -> None:
-    result = CliRunner().invoke(main, ["query", "THIS IS NOT CYPHER"])
-    assert result.exit_code == 1
-    assert result.output.startswith("Error:")
+    assert not looks_like_cypher("WITH t AS (SELECT 1 AS n) SELECT n FROM t")
+    assert not looks_like_cypher("WITH RECURSIVE r(n) AS (SELECT 1) SELECT * FROM r")
+    assert not looks_like_cypher(
+        "MERGE INTO records r USING x ON r.id = x.id WHEN MATCHED THEN DO NOTHING"
+    )
+    assert not looks_like_cypher("SELECT 'a -> b' AS arrow")
+    counted = kb("query", "WITH t AS (SELECT count(*) AS n FROM records) SELECT n FROM t")
+    assert json.loads(counted.stdout) == {"n": 0}
+    broken = kb("query", "SELECT FROM WHERE", code=1)
+    assert broken.output.startswith("Error: syntax error at or near")
+    assert broken.output.count("\n") == 1
 
 
 def test_parse_params() -> None:
-    assert parse_params(("a=1", "b=x", 'c={"k": [1]}', "d=", "e=true")) == {
+    from kb.cli import parse_params  # noqa: PLC0415
+
+    assert parse_params(("a=1", "b=x", "c=[1, 2]", 'd={"k": true}', "e=")) == {
         "a": 1,
         "b": "x",
-        "c": {"k": [1]},
-        "d": "",
-        "e": True,
+        "c": [1, 2],
+        "d": {"k": True},
+        "e": "",
     }
 
 
-def write_unit(home: Path, pkg: str) -> None:
-    unit = home / ".config" / "systemd" / "user" / UNIT_NAME
-    unit.parent.mkdir(parents=True, exist_ok=True)
-    unit.write_text(f"[Service]\nExecStart={pkg}/bin/neo4j console\n")
+# --- status -----------------------------------------------------------------------------
 
 
-@pytest.mark.usefixtures("cli_env")
-def test_status_ok_against_running_db(driver: Driver, tmp_path: Path, fake_systemctl) -> None:
-    bootstrap_schema(driver)
-    write_unit(tmp_path, os.environ["KB_NEO4J_PACKAGE"])
-    app = App(runner=RecordingRunner(fake_systemctl("active")), home=tmp_path)
-    result = CliRunner().invoke(main, ["--json", "status"], obj=app)
-    assert result.exit_code == 0, result.output
-    info = json.loads(result.output)
-    assert info["unit"] == "active"
-    assert info["bolt_reachable"] is True
-    assert info["schema_ok"] is True
-    assert {"record_id", "record_slug"} <= set(info["constraints"])
-    assert isinstance(info["counter"], int)
-    assert info["package"] == info["unit_package"] == os.environ["KB_NEO4J_PACKAGE"]
-    assert info["upgrade_pending"] is False
-    assert info["kb"]
+@pytest.mark.usefixtures("kb_env")
+def test_status_ok_against_the_server() -> None:
+    kb("add", "Counted", "--kind", "note", "--scope", "proj")
+    result = kb("status")
+    assert "(reachable)" in result.output
+    assert "database:     kb_mark as kb_mark" in result.output
+    assert "schema:       ok" in result.output
+    info = json.loads(kb("--json", "status").stdout)
+    assert info["reachable"] is True and info["schema_ok"] is True
+    assert (info["counter"], info["records"]) == (db.COUNTER_START + 1, 1)
+    assert "mark" in info["team"]
+    assert info["postgres"].startswith("18")
 
 
-@pytest.mark.usefixtures("cli_env")
-def test_status_names_the_build_commit(
-    tmp_path: Path, fake_systemctl, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    app = App(runner=RecordingRunner(fake_systemctl("active")), home=tmp_path)
+def test_status_exits_1_when_the_schema_is_older(kb_env) -> None:
+    kb_env.sql("UPDATE meta SET props = '{\"version\": 0}' WHERE name = 'schema'")
+    try:
+        result = kb("status", code=1)
+        assert "schema:       missing or older than this kb, run kb-setup" in result.output
+    finally:
+        db.bootstrap_schema(kb_env.conn)
+    kb("status")
+
+
+def test_status_exits_1_when_the_server_is_unreachable(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "closed.toml"
+    config.write_text(
+        '[server]\nhost = "127.0.0.1"\nport = 1\nuser = "mark"\nsslmode = "disable"\n'
+    )
+    monkeypatch.setenv("KB_CONFIG", str(config))
+    result = kb("status", code=1)
+    assert "server:       127.0.0.1:1 (unreachable)" in result.output
+    assert "schema:       error: kb server 127.0.0.1:1" in result.output
+
+
+def test_status_without_a_server_says_to_run_kb_setup(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("KB_CONFIG", str(tmp_path / "none.toml"))
+    result = kb("status", code=1)
+    assert "server:       not configured, run kb-setup" in result.output
+
+
+@pytest.mark.usefixtures("kb_env")
+def test_status_names_the_build_commit(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KB_BUILD_REV", "d37ecb6-dirty")
-    text = CliRunner().invoke(main, ["status"], obj=app)
-    assert f"kb:           {kb_version()} (d37ecb6-dirty)" in text.output
-    info = json.loads(CliRunner().invoke(main, ["--json", "status"], obj=app).output)
+    assert f"kb:           {kb_version()} (d37ecb6-dirty)" in kb("status").output
+    info = json.loads(kb("--json", "status").stdout)
     assert (info["kb"], info["kb_rev"]) == (kb_version(), "d37ecb6-dirty")
-
     # the dev shell sets no rev: the version alone
     monkeypatch.delenv("KB_BUILD_REV")
     assert version_text() == kb_version()
-    info = json.loads(CliRunner().invoke(main, ["--json", "status"], obj=app).output)
-    assert info["kb_rev"] is None
+    assert json.loads(kb("--json", "status").stdout)["kb_rev"] is None
 
 
-def test_version_flag_prints_the_build_commit(tmp_path: Path) -> None:
+def test_version_flag_prints_the_build_commit() -> None:
     # --version is fixed when the module loads, so it is read from a fresh process
     env = {**os.environ, "KB_BUILD_REV": "abc1234"}
     code = "from kb.cli import main; main(['--version'])"
@@ -125,167 +168,61 @@ def test_version_flag_prints_the_build_commit(tmp_path: Path) -> None:
     assert ran.stdout.strip() == f"kb, version {kb_version()} (abc1234)"
 
 
-@pytest.mark.usefixtures("cli_env")
-def test_status_flags_a_unit_running_an_older_package(tmp_path: Path, fake_systemctl) -> None:
-    write_unit(tmp_path, "/nix/store/0000000000000000000000000000000-neo4j-2025.01.0")
-    app = App(runner=RecordingRunner(fake_systemctl("active")), home=tmp_path)
-    result = CliRunner().invoke(main, ["status"], obj=app)
-    assert result.exit_code == 1
-    current = neo4j_version(Path(os.environ["KB_NEO4J_PACKAGE"]))
-    assert f"upgrade:      unit runs 2025.01.0, package is {current}: run kb-setup" in result.output
-
-    as_json = CliRunner().invoke(main, ["--json", "status"], obj=app)
-    info = json.loads(as_json.output)
-    assert info["upgrade_pending"] is True
-    assert info["unit_package"].endswith("-neo4j-2025.01.0")
-    assert info["package"] == os.environ["KB_NEO4J_PACKAGE"]
+# --- backup / restore -------------------------------------------------------------------
 
 
-@pytest.mark.usefixtures("cli_env")
-def test_status_exits_1_when_the_schema_is_incomplete(
-    driver: Driver, tmp_path: Path, fake_systemctl
-) -> None:
-    """A release that adds a constraint leaves the database short of it until kb-setup runs."""
-    bootstrap_schema(driver)
-    write_unit(tmp_path, os.environ["KB_NEO4J_PACKAGE"])
-    app = App(runner=RecordingRunner(fake_systemctl("active")), home=tmp_path)
-    assert CliRunner().invoke(main, ["status"], obj=app).exit_code == 0
-
-    driver.execute_query("DROP CONSTRAINT session_id", database_="neo4j")
-    try:
-        result = CliRunner().invoke(main, ["status"], obj=app)
-        assert result.exit_code == 1
-        assert "schema:       incomplete, run kb-setup" in result.output
-        info = json.loads(CliRunner().invoke(main, ["--json", "status"], obj=app).output)
-        assert info["schema_ok"] is False  # the JSON shape is unchanged
-        assert info["bolt_reachable"] is True  # what the hook reads, still true
-        assert "session_id" not in info["constraints"]
-    finally:
-        bootstrap_schema(driver)
-    assert CliRunner().invoke(main, ["status"], obj=app).exit_code == 0
-
-
-@pytest.mark.usefixtures("cli_env")
-def test_status_exits_1_when_the_full_text_index_is_stale(
-    driver: Driver, tmp_path: Path, fake_systemctl
-) -> None:
-    """A release that changes the index definition: the name is there, the definition is not."""
-    bootstrap_schema(driver)
-    write_unit(tmp_path, os.environ["KB_NEO4J_PACKAGE"])
-    app = App(runner=RecordingRunner(fake_systemctl("active")), home=tmp_path)
-    driver.execute_query("DROP INDEX record_text", database_="neo4j")
-    driver.execute_query(
-        "CREATE FULLTEXT INDEX record_text FOR (r:Record) ON EACH [r.title, r.body]",
-        database_="neo4j",
-    )
-    try:
-        result = CliRunner().invoke(main, ["status"], obj=app)
-        assert result.exit_code == 1
-        assert "schema:       stale (record_text), run kb-setup" in result.output
-        info = json.loads(CliRunner().invoke(main, ["--json", "status"], obj=app).output)
-        assert info["schema_ok"] is True  # complete: every name is there
-        assert info["schema_stale"] == ["record_text"]
-    finally:
-        bootstrap_schema(driver)
-    info = json.loads(CliRunner().invoke(main, ["--json", "status"], obj=app).output)
-    assert info["schema_stale"] == []
-
-
-def test_status_exits_1_when_unit_is_down(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_systemctl
-) -> None:
-    cfg = tmp_path / "config.toml"
-    cfg.write_text("[neo4j]\nbolt_port = 1\n")  # nothing listens on port 1
-    monkeypatch.setenv("KB_CONFIG", str(cfg))
-    app = App(runner=RecordingRunner(fake_systemctl("inactive")), home=tmp_path)
-    result = CliRunner().invoke(main, ["status"], obj=app)
-    assert result.exit_code == 1
-    assert "unit:         inactive" in result.output
-    assert "unreachable" in result.output
-
-
-@pytest.mark.parametrize(("action", "waits"), [("start", 1), ("restart", 1), ("stop", 0)])
-def test_service_actions_wait_for_readiness_after_a_start(
-    tmp_path: Path, fake_systemctl, action: str, waits: int
-) -> None:
-    runner = RecordingRunner(fake_systemctl("active"))
-    waited: list[tuple[str, ...]] = []
-    app = App(runner=runner, home=tmp_path, waiter=lambda: waited.append(runner.calls[-1].argv))
-    result = CliRunner().invoke(main, ["service", action], obj=app)
-    assert result.exit_code == 0, result.output
-    assert runner.calls[0].argv == ("systemctl", "--user", action, UNIT_NAME)
-    assert waited == [("systemctl", "--user", action, UNIT_NAME)] * waits
-    assert result.output.strip() == "active"
-
-
-def test_service_start_reports_a_readiness_timeout(tmp_path: Path, fake_systemctl) -> None:
-    def never_ready() -> None:
-        raise TimeoutError("bolt on 127.0.0.1:1 not reachable after 30s; see: journalctl")
-
-    app = App(
-        runner=RecordingRunner(fake_systemctl("activating")), home=tmp_path, waiter=never_ready
-    )
-    result = CliRunner().invoke(main, ["service", "start"], obj=app)
-    assert result.exit_code == 1
-    assert (
-        result.output.strip()
-        == "Error: bolt on 127.0.0.1:1 not reachable after 30s; see: journalctl"
+def test_backup_and_restore_round_trip(kb_env, monkeypatch) -> None:
+    backups = kb_env.home / "backups"
+    kb_env.config_file.write_text(kb_env.config_file.read_text() + f'[backup]\ndir = "{backups}"\n')
+    kept = json.loads(kb("--json", "add", "Kept", "--kind", "note", "--scope", "proj").stdout)
+    kb("add", "Personal, kept too", "--kind", "note", "--scope", "personal")
+    dump = Path(json.loads(kb("--json", "backup").stdout)["file"])
+    assert dump.parent == backups and dump.name.startswith("kb_mark-")
+    assert dump.read_bytes().startswith(b"PGDMP")
+    assert oct(backups.stat().st_mode & 0o777) == "0o700"
+    later = json.loads(
+        kb("--json", "add", "Written later", "--kind", "note", "--scope", "proj").stdout
     )
 
+    restored = kb("restore", str(dump))
+    assert restored.stdout.splitlines() == [f"restored {dump}"]
+    assert restored.stderr.count("pre-restore dump: ") == 1
+    titles = [r["title"] for r in kb_env.sql("SELECT title FROM records ORDER BY id")]
+    assert titles == ["Kept", "Personal, kept too"]
+    assert kb_env.value("SELECT count(*) FROM postings WHERE record_id = %(i)s", i=kept["id"]) > 0
+    assert kb("show", str(later["id"]), code=1).output.strip() == f"Error: no record {later['id']}"
+    # the restore kept the database shared, personal records still hidden from the team
+    with kb_env.server.as_developer("ivan", "kb_mark") as conn:
+        seen = [r["title"] for r in conn.execute("SELECT title FROM records ORDER BY id")]
+    assert seen == ["Kept"]
+    # the safety dump holds what was there before the restore
+    (safety,) = backups.glob("pre-restore-*.dump")
+    kb("restore", str(safety))
+    assert kb_env.value("SELECT count(*) FROM records") == 3
 
-def test_subprocess_failures_become_click_errors(tmp_path: Path, monkeypatch) -> None:
-    def no_systemctl(call: Call) -> subprocess.CompletedProcess[str]:
-        raise FileNotFoundError(2, "No such file or directory", call.argv[0])
 
+def test_restore_refuses_what_is_not_a_kb_backup(kb_env) -> None:
+    neo4j_dump = kb_env.home / "kb-2026-09-01.dump"
+    neo4j_dump.write_bytes(b"DZV1\x00neo4j")
+    result = kb("restore", str(neo4j_dump), code=1)
+    assert "is not a kb backup" in result.output
+    assert "kb migrate neo4j" in result.output
+
+
+@pytest.mark.usefixtures("kb_env")
+def test_a_failing_pg_dump_becomes_one_error(tmp_path: Path) -> None:
     def failing(call: Call) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(list(call.argv), 3, "", "")
+        return subprocess.CompletedProcess(list(call.argv), 3, "", "pg_dump: error: boom")
 
-    def must_not_wait() -> None:
-        raise AssertionError("waiter must not run when the service was never started")
-
-    monkeypatch.setenv("KB_CONFIG", str(tmp_path / "none.toml"))
-    missing = CliRunner().invoke(
-        main,
-        ["service", "stop"],
-        obj=App(runner=RecordingRunner(no_systemctl), home=tmp_path, waiter=must_not_wait),
-    )
-    assert missing.exit_code == 1
-    assert missing.output.strip() == "Error: not found: systemctl"
-
-    failed = CliRunner().invoke(
-        main,
-        ["backup"],
-        obj=App(runner=RecordingRunner(failing), home=tmp_path, waiter=must_not_wait),
-    )
-    assert failed.exit_code == 1
-    assert (
-        failed.output.strip() == f"Error: systemctl --user stop {UNIT_NAME} failed with exit code 3"
-    )
-
-
-def test_restore_prints_the_safety_dump_once(tmp_path: Path, monkeypatch, fake_systemctl) -> None:
-    def admin_and_systemctl(call: Call) -> subprocess.CompletedProcess[str]:
-        if "dump" in call.argv:
-            flag = next(a for a in call.argv if a.startswith("--to-path="))
-            (Path(flag.removeprefix("--to-path=")) / "neo4j.dump").write_bytes(b"dump")
-        return fake_systemctl("active")(call)
-
-    monkeypatch.setenv("KB_CONFIG", str(tmp_path / "none.toml"))
-    dump = tmp_path / "kb-2026-09-01.dump"
-    dump.write_bytes(b"x")
-    app = App(runner=RecordingRunner(admin_and_systemctl), home=tmp_path, waiter=lambda: None)
-    result = CliRunner().invoke(main, ["restore", str(dump)], obj=app)
-    assert result.exit_code == 0, result.output
-    safety_lines = [
-        line for line in result.stderr.splitlines() if line.startswith("pre-restore dump: ")
-    ]
-    assert len(safety_lines) == 1
-    assert result.stdout.splitlines() == [f"restored {dump}"]
-    assert result.output.count("pre-restore dump:") == 1
-
-    as_json = CliRunner().invoke(main, ["--json", "restore", str(dump)], obj=app)
-    assert as_json.exit_code == 0, as_json.output
-    assert set(json.loads(as_json.stdout)) == {"restored", "pre_restore_dump"}
+    runner = RecordingRunner(failing)
+    result = kb("backup", code=1, obj=App(runner=runner, home=tmp_path))
+    assert result.output.startswith("Error: ")
+    assert "pg_dump --format=custom" in result.output and "exit code 3" in result.output
+    assert "pg_dump: error: boom" in result.output
+    # the password reaches pg_dump through its environment, never its command line
+    (call,) = runner.calls
+    assert call.env["PGUSER"] == "kb_mark" and call.env["PGDATABASE"] == "kb_mark"
+    assert call.env["PGPASSWORD"] and call.env["PGPASSWORD"] not in " ".join(call.argv)
 
 
 def test_help_of_every_command() -> None:
@@ -294,10 +231,15 @@ def test_help_of_every_command() -> None:
         ["--help"],
         ["status", "--help"],
         ["config", "--help"],
-        ["service", "--help"],
         ["query", "--help"],
         ["backup", "--help"],
         ["restore", "--help"],
+        ["admin", "--help"],
+        ["admin", "add-user", "--help"],
+        ["admin", "remove-user", "--help"],
+        ["admin", "users", "--help"],
+        ["migrate", "neo4j", "--help"],
     ):
         result = runner.invoke(main, args)
         assert result.exit_code == 0, (args, result.output)
+    assert runner.invoke(main, ["service", "--help"]).exit_code == 2  # no local service

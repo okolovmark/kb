@@ -1,15 +1,15 @@
-"""Search over the summary, the escaped retry, and the duplicate check of add."""
+"""Search: BM25 per field over the words, the summary included; the duplicate check of add."""
 
 import json
+import math
 from typing import Any
 
 import pytest
 from click.testing import CliRunner, Result
 
 from conftest import with_area
-from kb import similar
+from kb import db, similar
 from kb.cli import EXIT_SIMILAR, main
-from kb.records import lucene_escape
 
 
 def kb(*args: str, code: int = 0) -> Result:
@@ -27,53 +27,74 @@ def add(title: str, *args: str) -> int:
 
 
 def count_records(kb_env) -> int:
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (r:Record) RETURN count(r) AS n", database_="neo4j"
-    )
-    return rows[0]["n"]
+    return kb_env.value("SELECT count(*) FROM records")
 
 
 # --- search -----------------------------------------------------------------------------
 
 
-def test_lucene_escape_leaves_words_and_neutralises_syntax() -> None:
-    assert lucene_escape("plain words") == "plain words"
-    assert lucene_escape("/srv full") == "\\/srv full"
-    assert lucene_escape('a "b (c) [d] {e} ^f ~g *h ?i :j \\k + -l !m') == (
-        'a \\"b \\(c\\) \\[d\\] \\{e\\} \\^f \\~g \\*h \\?i \\:j \\\\k \\+ \\-l \\!m'
-    )
-    assert lucene_escape("x && y || z") == "x \\&& y \\|| z"
-    assert lucene_escape("cats AND dogs OR NOT birds") == "cats and dogs or not birds"
-    assert lucene_escape("ANDROID ORDER") == "ANDROID ORDER"  # whole words only
+def bm25_reference(docs: dict[int, dict[str, str]], query: str) -> list[tuple[int, float]]:
+    """BM25 per field, summed, in plain Python: the model the SQL is checked against
+    (docs/adr/0013), the statistics over every record given."""
+    fields = ("title", "summary", "body", "brief")
+    toks = {i: {f: db.tokens(d.get(f)) for f in fields} for i, d in docs.items()}
+    score: dict[int, float] = {}
+    for f in fields:
+        with_field = {i: t[f] for i, t in toks.items() if t[f]}
+        if not with_field:
+            continue
+        n = len(with_field)
+        avgdl = sum(len(t) for t in with_field.values()) / n
+        for term in db.tokens(query):
+            holders = {i: t.count(term) for i, t in with_field.items() if term in t}
+            idf = math.log(1 + (n - len(holders) + 0.5) / (len(holders) + 0.5))
+            for i, tf in holders.items():
+                norm = 1.2 * (1 - 0.75 + 0.75 * len(with_field[i]) / avgdl)
+                score[i] = score.get(i, 0.0) + idf * tf / (tf + norm)
+    return sorted(score.items(), key=lambda x: (-x[1], x[0]))
 
 
 @pytest.mark.usefixtures("kb_env")
-def test_search_finds_the_summary() -> None:
-    rid = add("Payment terms", "--kind", "reference", "--summary", "shared across companies")
-    hits = kb_json("search", "companies")["hits"]
-    assert [h["id"] for h in hits] == [rid]
+def test_search_ranks_as_bm25_per_field_summed() -> None:
+    docs = {
+        add("Stock picking states", "--kind", "note", "--body", "picking moves to done"): {
+            "title": "Stock picking states",
+            "body": "picking moves to done",
+        },
+        add("Picking", "--kind", "howto", "--summary", "validate a picking"): {
+            "title": "Picking",
+            "summary": "validate a picking",
+        },
+        add("Invoice states", "--kind", "note", "--body", "an invoice moves to posted"): {
+            "title": "Invoice states",
+            "body": "an invoice moves to posted",
+        },
+        add("Unrelated", "--kind", "note", "--body", "nothing about it at all"): {
+            "title": "Unrelated",
+            "body": "nothing about it at all",
+        },
+    }
+    for query in ("picking states", "picking picking", "moves done invoice", "states"):
+        hits = kb_json("search", query)["hits"]
+        expected = bm25_reference(docs, query)
+        assert [h["id"] for h in hits] == [i for i, _ in expected], query
+        assert [h["score"] for h in hits] == pytest.approx([s for _, s in expected]), query
 
 
 @pytest.mark.usefixtures("kb_env")
-def test_search_keeps_lucene_syntax() -> None:
+def test_search_matches_words_and_has_no_syntax() -> None:
     first = add("Alpha widget")
-    second = add("Beta gadget")
-    assert {h["id"] for h in kb_json("search", "alpha OR beta")["hits"]} == {first, second}
-    assert [h["id"] for h in kb_json("search", "title:alpha")["hits"]] == [first]
-    result = kb_json("search", "alp*")
-    assert [h["id"] for h in result["hits"]] == [first]
-    assert result["plain_text"] is False
-
-
-@pytest.mark.usefixtures("kb_env")
-def test_a_query_lucene_rejects_is_searched_as_plain_text() -> None:
-    rid = add("Scratch space", "--kind", "note", "--body", "/srv is a small disk")
-    result = kb("search", "/srv disk")  # an unterminated /regex/
-    assert result.stderr == "kb search: not valid Lucene syntax, searched as plain text\n"
-    assert result.stdout.startswith(f"[{rid}] note scratch_space Scratch space")
-    as_json = CliRunner().invoke(main, ["--json", "search", 'unbalanced "quote'])
-    assert as_json.exit_code == 0, as_json.output
-    assert json.loads(as_json.stdout) == {"hits": [], "plain_text": True}
+    second = add("Beta gadget", "--kind", "note", "--body", "stock.picking and a-b split")
+    assert {h["id"] for h in kb_json("search", "alpha beta")["hits"]} == {first, second}
+    # a dot between two word characters joins them; a hyphen splits, as Lucene tokenizes
+    assert [h["id"] for h in kb_json("search", "stock.picking")["hits"]] == [second]
+    assert kb_json("search", "picking")["hits"] == []
+    assert [h["id"] for h in kb_json("search", "split b")["hits"]] == [second]
+    # what Lucene parsed as syntax is words now: no error, no retry
+    result = kb("search", "/srv disk")
+    assert result.stderr == ""
+    assert kb_json("search", 'unbalanced "quote') == {"hits": []}
+    assert kb_json("search", "!!! ...") == {"hits": []}
 
 
 # --- similarity -------------------------------------------------------------------------

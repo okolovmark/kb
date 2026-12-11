@@ -36,10 +36,7 @@ def ids(proposal: dict[str, Any]) -> list[int]:
 
 
 def events_count(kb_env) -> int:
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (e:Event) RETURN count(e) AS n", database_="neo4j"
-    )
-    return rows[0]["n"]
+    return kb_env.value("SELECT count(*) FROM events")
 
 
 def test_overlapping_records_with_the_same_areas_are_proposed_for_a_merge(kb_env) -> None:
@@ -74,7 +71,7 @@ def test_untagged_overlaps_are_proposed_too(kb_env) -> None:
     b = add("Mouser rate limits per minute and per day", "--kind", "note", "--tag", "demo")
     for other in ("Deploy checklist", "Backup schedule", "Release notes"):  # words get their weight
         add(other, "--kind", "note", "--tag", "demo")
-    kb_env.driver.execute_query("MATCH (r:Record) SET r.tags = []", database_="neo4j")
+    kb_env.sql("UPDATE records SET tags = '{}'")
     (merge,) = proposals("merge")
     assert sorted(ids(merge)) == [a, b]
     assert merge["reason"].startswith("no area tags on any of them;")

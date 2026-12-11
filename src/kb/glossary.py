@@ -14,10 +14,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
-from neo4j import ManagedTransaction
-
 from kb import adr, records, tags
 from kb.changes import Change
+from kb.db import Tx
 
 # the mark on the term records and on the links they name; not the decision records' git-sync,
 # so the reconciliation of one never touches the other's edges
@@ -207,16 +206,18 @@ def term_id(scope: str, name: str) -> str:
 # --- the sync ---------------------------------------------------------------------------
 
 
-def synced(tx: ManagedTransaction, scope: str) -> list[records.Record]:
+def synced(tx: Tx, scope: str) -> list[records.Record]:
     """The term records the git sync holds in one scope, archived ones included."""
-    rows = tx.run(
-        "MATCH (r:Record:Term {source: 'git', scope: $scope}) RETURN r ORDER BY r.id", scope=scope
+    rows = tx.all(
+        "SELECT * FROM records WHERE kind = 'term' AND source = 'git' AND scope = %(scope)s "
+        "ORDER BY id",
+        {"scope": scope},
     )
-    return [records.Record.from_node(row["r"]) for row in rows]
+    return [records.Record.from_row(row) for row in rows]
 
 
 def upsert(
-    tx: ManagedTransaction,
+    tx: Tx,
     glossary: Glossary,
     *,
     scope: str,
@@ -316,7 +317,7 @@ def _changes(current: records.Record, title: str, body: str, areas: list[str]) -
 
 
 def _apply(
-    tx: ManagedTransaction,
+    tx: Tx,
     current: records.Record,
     changed: dict[str, Any],
     links: list[str],
@@ -331,7 +332,7 @@ def _apply(
     shown = sorted(k for k in changed if k != "synced_tags")
     if not shown and not links:
         if changed:
-            tx.run("MATCH (r:Record {id: $id}) SET r += $props", id=current.id, props=changed)
+            records.update(tx, current.id, changed)
         return
     payload: dict[str, Any] = {"changed": shown + (["links"] if links else [])}
     if links:
@@ -344,7 +345,7 @@ def _apply(
 
 
 def _links(
-    tx: ManagedTransaction,
+    tx: Tx,
     rows: list[tuple[Term, list[str]]],
     by_name: dict[str, records.Record],
     *,
@@ -357,11 +358,10 @@ def _links(
     named: dict[int, list[str]] = {by_name[term.name].id: keys(term.text) for term, _ in rows}
     wanted_keys = sorted({k for ks in named.values() for k in ks})
     holders: dict[str, list[int]] = {}
-    for row in tx.run(
-        "MATCH (r:Record) WHERE r.external_id IN $keys AND r.scope IN $view "
-        "RETURN r.external_id AS key, r.id AS id ORDER BY r.id",
-        keys=wanted_keys,
-        view=view,
+    for row in tx.all(
+        "SELECT external_id AS key, id FROM records WHERE external_id = ANY(%(keys)s::text[]) "
+        "AND scope = ANY(%(view)s::text[]) ORDER BY id",
+        {"keys": wanted_keys, "view": view},
     ):
         holders.setdefault(row["key"], []).append(row["id"])
     wanted = {
@@ -374,11 +374,10 @@ def _links(
     terms = set(named)
     linked = {
         row["b"]
-        for row in tx.run(
-            "MATCH (a:Record)-[:RELATED {origin: $origin}]->(b:Record) WHERE a.id IN $ids "
-            "RETURN DISTINCT b.id AS b",
-            origin=ORIGIN,
-            ids=sorted(terms),
+        for row in tx.all(
+            "SELECT DISTINCT b FROM links WHERE type = 'RELATED' AND origin = %(origin)s "
+            "AND a = ANY(%(ids)s::int[])",
+            {"origin": ORIGIN, "ids": sorted(terms)},
         )
     }
     return records.reconcile_edges(

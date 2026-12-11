@@ -409,7 +409,7 @@ export const register: Register = on => {
     const armedId = await read($, armed)
     const busyId = await read($, busy)
     const isOthersShown = await read($, showOthers)
-    if (data === null) return <Text dimColor>kb: no standup (kb on PATH? neo4j-kb.service up?)</Text>
+    if (data === null) return <Text dimColor>kb: no standup (kb on PATH? the kb server reachable: kb status)</Text>
     const counts = countByLevel(data.tasks)
     // a CSS surface draws a bordered Box as a rounded card; the terminal would spend two rows on it
     const hasCards = e.surface !== 'terminal'

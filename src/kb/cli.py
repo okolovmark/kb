@@ -1,46 +1,46 @@
-"""kb command line: service and store (phase 0); records, tasks, standup, sync, migration."""
+"""kb command line: records, tasks, standup, sync, search; the team server's admin."""
 
 import contextlib
+import contextvars
+import dataclasses
 import datetime as dt
-import errno
 import functools
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, TypeVar
 
 import click
-from neo4j import Driver, ManagedTransaction
-from neo4j.exceptions import DriverError, Neo4jError
-from neo4j.graph import Node, Relationship
-from neo4j.graph import Path as GraphPath
-from neo4j.time import Date, DateTime, Duration, Time
+import psycopg
 
 from kb import (
+    admin,
     adr,
     adr_check,
     calendar,
     consolidate,
     db,
     glossary,
-    migrate,
-    migrate_journal,
-    migrate_nodes,
+    migrate_neo4j,
     records,
     scopes,
-    service,
     similar,
     sync_git,
     sync_odoo,
     tags,
     urgency,
+)
+from kb import (
+    backup as backup_mod,
 )
 from kb.changes import Change
 from kb.config import (
@@ -48,13 +48,14 @@ from kb.config import (
     ConfigError,
     GitSource,
     OdooSource,
+    Server,
     config_path,
     dump_toml,
     load,
     render_default,
     to_plain,
 )
-from kb.paths import Paths, neo4j_package, neo4j_version
+from kb.db import DbError, Tx
 from kb.runner import Runner, SubprocessRunner, format_process_error
 
 T = TypeVar("T")
@@ -65,6 +66,10 @@ EXIT_SIMILAR = 5
 # kb scope: a path in no scope (which), a NAME or PATH already taken (add)
 EXIT_NO_SCOPE = 3
 EXIT_SCOPE_CONFLICT = 6
+# the database errors a command turns into one line
+DB_ERRORS = (psycopg.Error, DbError)
+# the handle whose database this command reads, printed in its ids ([ivan:369]); None: your own
+READING: contextvars.ContextVar[str | None] = contextvars.ContextVar("reading", default=None)
 
 
 def kb_version() -> str:
@@ -90,15 +95,22 @@ def version_text() -> str:
     return f"{kb_version()} ({rev})" if rev else kb_version()
 
 
+def rid(record_id: int) -> str:
+    """A record's id as this command prints it: ``369`` in your own kb, ``ivan:369`` in ivan's."""
+    handle = READING.get()
+    return f"{handle}:{record_id}" if handle else str(record_id)
+
+
 @dataclass
 class App:
-    """Per-invocation state shared by the commands: --json, config, runner, readiness waiter."""
+    """Per-invocation state shared by the commands: --json, config, runner, whose kb is read."""
 
     as_json: bool = False
     runner: Runner = field(default_factory=SubprocessRunner)
     home: Path = field(default_factory=Path.home)
-    waiter: Callable[[], None] | None = None
     _cfg: Config | None = None
+    # --user HANDLE or a HANDLE:REF: another developer's database, read only
+    other: str | None = None
 
     @property
     def cfg(self) -> Config:
@@ -110,38 +122,12 @@ class App:
                 raise click.ClickException(str(exc)) from exc
         return self._cfg
 
-    @property
-    def paths(self) -> Paths:
-        """Filesystem layout for the loaded config."""
-        return Paths.from_config(self.cfg, self.home)
-
-    def driver(self) -> Driver:
-        """A new driver for the configured bolt port; fails fast when nothing listens on it."""
-        port = self.cfg.neo4j.bolt_port
-        if not db.bolt_open(db.BOLT_HOST, port):
-            raise click.ClickException(
-                f"neo4j-kb is not reachable on {db.bolt_uri(port)}: kb status / kb service start"
-            )
-        return db.connect(self.cfg, auth_file=self.paths.auth_file)
-
-    def package(self) -> Path:
-        """The neo4j store path from KB_NEO4J_PACKAGE; a click error when it is unset."""
-        try:
-            return neo4j_package()
-        except RuntimeError as exc:
-            raise click.ClickException(str(exc)) from exc
-
-    def wait(self) -> None:
-        """Block until the database answers after a start; tests inject a fake."""
-        if self.waiter is not None:
-            self.waiter()
-        else:
-            service.wait_until_ready(self.cfg, self.paths.auth_file)
-
     def emit(self, data: dict[str, Any], text: str) -> None:
         """Print *data* as indented JSON under --json, else *text* (nothing when it is empty)."""
         if self.as_json:
-            click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+            if self.other is not None:
+                data = {"user": self.other, **data}
+            click.echo(json.dumps(data, ensure_ascii=False, indent=2, default=str))
         elif text:
             click.echo(text)
 
@@ -151,7 +137,7 @@ class App:
         return os.environ.get("KB_SESSION") or None
 
     def current_session(
-        self, tx: ManagedTransaction, scopes: list[str] | None, at: dt.datetime
+        self, tx: Tx, scopes: list[str] | None, at: dt.datetime
     ) -> records.Record | None:
         """The Session record this write belongs to (``KB_SESSION``, else the latest open one
         in the view); None when there is none."""
@@ -161,15 +147,51 @@ class App:
         """What ``Event.session`` gets: the resolved session's id, else the raw ``KB_SESSION``."""
         return current.session_id if current is not None else self.session
 
-    def write(self, fn: Callable[[ManagedTransaction], T]) -> T:
-        """Run *fn* in one managed write transaction on a fresh driver."""
-        with self.driver() as driver, driver.session(database=db.DATABASE) as session:
-            return session.execute_write(fn)
+    def connect(self, handle: str | None = None) -> psycopg.Connection[Any]:
+        """A connection to your database, or to *handle*'s."""
+        return db.connect(self.cfg, handle=handle)
 
-    def read(self, fn: Callable[[ManagedTransaction], T]) -> T:
-        """Run *fn* in one managed read transaction on a fresh driver."""
-        with self.driver() as driver, driver.session(database=db.DATABASE) as session:
-            return session.execute_read(fn)
+    def write(self, fn: Callable[[Tx], T]) -> T:
+        """Run *fn* in one transaction on your own database; refused while reading another's."""
+        if self.other is not None:
+            raise click.ClickException(
+                f"{self.other}'s kb is read-only to you: writes go to your own kb, without "
+                "--user and without a HANDLE: before the id"
+            )
+        with self.connect() as conn, db.transaction(conn) as tx:
+            return fn(tx)
+
+    def read(self, fn: Callable[[Tx], T]) -> T:
+        """Run *fn* in one read-only transaction on the database this command reads."""
+        with self.connect(self.other) as conn, db.transaction(conn, read_only=True) as tx:
+            return fn(tx)
+
+    def reading(self, handle: str | None) -> None:
+        """Read *handle*'s kb from here on (None: your own); a second, different one is refused."""
+        if handle is None or handle == self.cfg.server.user:
+            return
+        db.check_handle(handle)
+        if self.other is not None and self.other != handle:
+            raise click.UsageError(f"one kb per command: {self.other} and {handle} named")
+        self.other = handle
+        READING.set(handle)
+
+    def ref(self, text: str) -> str:
+        """*text* without a ``HANDLE:`` in front; the handle, when there is one, is the kb read.
+
+        A glossary term's key starts with its scope (``proj:term:Quotation``), never a handle:
+        a scope name, global and personal in front stay part of the ref."""
+        handle, sep, rest = text.partition(":")
+        if (
+            sep
+            and rest
+            and db.HANDLE_RE.fullmatch(handle)
+            and handle not in ("global", "personal", *self.cfg.scopes)
+        ):
+            with cli_errors():
+                self.reading(handle)
+            return rest
+        return text
 
 
 pass_app = click.make_pass_decorator(App)
@@ -183,7 +205,7 @@ class TagRefusal(click.ClickException):
 
 @contextmanager
 def cli_errors() -> Iterator[None]:
-    """Turn subprocess, driver and file errors into one-line click errors."""
+    """Turn subprocess, database and file errors into one-line click errors."""
     try:
         yield
     except tags.TagError as exc:
@@ -194,90 +216,87 @@ def cli_errors() -> Iterator[None]:
         raise click.ClickException(format_process_error(exc)) from exc
     except FileNotFoundError as exc:
         raise click.ClickException(f"not found: {exc.filename or exc}") from exc
+    except psycopg.errors.InsufficientPrivilege as exc:
+        raise click.ClickException(f"not allowed: {db.first_line(exc)}") from exc
+    except psycopg.errors.ReadOnlySqlTransaction as exc:
+        raise click.ClickException(f"read-only: {db.first_line(exc)}") from exc
     # TimeoutError and PermissionError (chmod on a FUSE mount) are OSErrors too
-    except (Neo4jError, DriverError, ValueError, OSError, service.RestoreError) as exc:
-        raise click.ClickException(str(exc)) from exc
+    except (
+        *DB_ERRORS,
+        ValueError,
+        OSError,
+        backup_mod.BackupError,
+        admin.AdminError,
+        migrate_neo4j.MigrationError,
+    ) as exc:
+        message = db.first_line(exc) if isinstance(exc, psycopg.Error) else str(exc)
+        raise click.ClickException(message) from exc
 
 
-@click.group(help="kb: personal knowledge graph and todo on Neo4j.")
+@click.group(help="kb: personal knowledge graph and todo on the team's PostgreSQL.")
 @click.version_option(version_text(), prog_name="kb")
 @click.option("--json", "as_json", is_flag=True, help="Structured output as JSON where available.")
 @click.pass_context
 def main(ctx: click.Context, as_json: bool) -> None:
     """Root group: creates the App unless a test injected one, records --json."""
-    # the driver asks the server for no notifications; this catches any that slip through
-    logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
+    logging.getLogger("psycopg").setLevel(logging.ERROR)
     if ctx.obj is None:
         ctx.obj = App()
     ctx.obj.as_json = as_json
+    READING.set(ctx.obj.other)
 
 
 # --- status -----------------------------------------------------------------------------
 
 
 @main.command(
-    help="Service, bolt, schema, counter, versions; exit 1 when the service is down, the "
-    "schema is incomplete or stale, or the unit runs an older neo4j than the installed package."
+    help="Server, database, schema, counter, team, versions; exit 1 when the server is "
+    "unreachable or the schema is missing or older than this kb (run kb-setup)."
 )
 @pass_app
 def status(app: App) -> None:
-    """Print unit, bolt, schema, counter, versions; exit 1 when unhealthy, incomplete or stale."""
+    """Print where kb connects and what it finds there; exit 1 when unhealthy."""
     cfg = app.cfg
-    with cli_errors():
-        state = service.unit_state(app.runner)
-    reachable = db.bolt_open(db.BOLT_HOST, cfg.neo4j.bolt_port)
-    pkg = _neo4j_package_or_none()
-    unit_pkg = service.unit_exec_package(app.paths.unit_file)
-    # after `nix profile upgrade` the unit still runs the old store path until kb-setup
-    upgrade_pending = pkg is not None and unit_pkg is not None and pkg != unit_pkg
+    server = cfg.server
     info: dict[str, Any] = {
-        "unit": state,
-        "bolt": db.bolt_uri(cfg.neo4j.bolt_port),
-        "bolt_reachable": reachable,
+        "server": db.describe(server) if server.host else None,
+        "user": server.user or None,
+        "database": db.database_name(server.user) if server.user else None,
+        "reachable": False,
         "schema_ok": None,
-        "schema_stale": [],
-        "constraints": [],
         "counter": None,
-        "neo4j": neo4j_version(pkg) if pkg else "unknown",
-        "package": str(pkg) if pkg else None,
-        "unit_package": str(unit_pkg) if unit_pkg else None,
-        "upgrade_pending": upgrade_pending,
+        "records": None,
+        "team": [],
+        "postgres": None,
         "kb": kb_version(),
         "kb_rev": build_rev(),
     }
-    if reachable:
-        _probe_schema(app, info)
+    try:
+        with app.connect() as conn, db.transaction(conn, read_only=True) as tx:
+            info["reachable"] = True
+            info["postgres"] = tx.value("SHOW server_version")
+            info["schema_ok"] = db.schema_present(tx)
+            if info["schema_ok"]:
+                info["counter"] = db.counter_value(tx)
+                info["records"] = records.count_records(tx)
+            info["team"] = [db.handle_of(d) for d in db.team_databases(tx)]
+    except (*DB_ERRORS, OSError) as exc:
+        info["error"] = db.first_line(exc)
     lines = [
-        f"unit:         {info['unit']}",
-        f"bolt:         {info['bolt']} {'reachable' if reachable else 'unreachable'}",
+        f"server:       {info['server'] or 'not configured, run kb-setup'}"
+        + (f" ({'reachable' if info['reachable'] else 'unreachable'})" if server.host else ""),
+        f"database:     {info['database'] or '-'} as "
+        f"{db.role_name(server.user) if server.user else '-'}",
         f"schema:       {_schema_line(info)}",
         f"counter:      {info['counter']}",
-        f"neo4j:        {info['neo4j']}",
+        f"records:      {info['records']}",
+        f"team:         {', '.join(info['team']) or '-'}",
+        f"postgres:     {info['postgres'] or '-'}",
         f"kb:           {version_text()}",
     ]
-    if upgrade_pending:
-        lines.append(
-            f"upgrade:      unit runs {neo4j_version(unit_pkg)}, package is "
-            f"{neo4j_version(pkg)}: run kb-setup"
-        )
     app.emit(info, "\n".join(lines))
-    # an incomplete or stale schema is as actionable as a pending upgrade: a release that adds
-    # a constraint or changes the full-text index leaves the database behind until kb-setup
-    # runs, and nothing else says so
-    unhealthy = state != "active" or not reachable or upgrade_pending
-    if unhealthy or info["schema_ok"] is False or info["schema_stale"]:
+    if not info["reachable"] or not info["schema_ok"]:
         sys.exit(1)
-
-
-def _probe_schema(app: App, info: dict[str, Any]) -> None:
-    try:
-        with app.driver() as driver:
-            info["constraints"] = sorted(db.constraint_names(driver))
-            info["schema_ok"] = db.schema_present(driver)
-            info["schema_stale"] = db.stale_indexes(driver)
-            info["counter"] = db.counter_value(driver)
-    except (Neo4jError, DriverError, ValueError) as exc:
-        info["error"] = str(exc)
 
 
 def _schema_line(info: dict[str, Any]) -> str:
@@ -285,18 +304,7 @@ def _schema_line(info: dict[str, Any]) -> str:
         return f"error: {info['error']}"
     if info["schema_ok"] is None:
         return "unknown"
-    if not info["schema_ok"]:
-        return "incomplete, run kb-setup"
-    if info["schema_stale"]:
-        return f"stale ({', '.join(info['schema_stale'])}), run kb-setup"
-    return "ok"
-
-
-def _neo4j_package_or_none() -> Path | None:
-    try:
-        return neo4j_package()
-    except RuntimeError:
-        return None
+    return "ok" if info["schema_ok"] else "missing or older than this kb, run kb-setup"
 
 
 # --- config -----------------------------------------------------------------------------
@@ -319,7 +327,7 @@ def config_show(app: App) -> None:
 @pass_app
 def config_init(app: App) -> None:
     """Write the default config file; an existing file is left untouched."""
-    path = app.paths.config_file
+    path = config_path(app.home)
     if path.exists():
         click.echo(f"{path} exists, not overwritten")
         return
@@ -519,75 +527,60 @@ def scope_which(app: App, path: str) -> None:
     app.emit({"scope": name, "path": scopes.display(target, app.home)}, name)
 
 
-# --- service ----------------------------------------------------------------------------
-
-
-@main.group("service", help="Control the neo4j-kb user service.")
-def service_group() -> None:
-    """Group for the neo4j-kb.service subcommands."""
-    pass
-
-
-def _service_action(name: str, help_text: str) -> Callable[[App], None]:
-    @service_group.command(name, help=help_text)
-    @pass_app
-    def action(app: App) -> None:
-        with cli_errors():
-            service.systemctl(app.runner, name, service.UNIT_NAME)
-            if name != "stop":
-                app.wait()
-            click.echo(service.unit_state(app.runner))
-
-    return action
-
-
-_service_action("start", "Start the service.")
-_service_action("stop", "Stop the service.")
-_service_action("restart", "Restart the service.")
-
-
-@service_group.command("logs", help="Show the service journal.")
-@click.option("-n", "lines", default=200, show_default=True, help="Lines to show.")
-@click.option("-f", "--follow", is_flag=True, help="Keep following the journal.")
-@pass_app
-def service_logs(app: App, lines: int, follow: bool) -> None:
-    """Show the unit journal; Ctrl-C ends --follow without an error."""
-    try:
-        with cli_errors():
-            service.journalctl(app.runner, lines, follow)
-    except KeyboardInterrupt:
-        # Ctrl-C is how -f ends
-        return
-
-
 # --- query ------------------------------------------------------------------------------
 
+# what a Cypher statement starts with, or the arrow of a pattern in it; kb query answers it with
+# the replacement instead of a syntax error. SQL's WITH and MERGE INTO are SQL.
+CYPHER = (
+    r"^\s*((optional\s+)?match\s*\(|merge\s*\(|create\s*\(|unwind\s|return\s|return$"
+    r"|detach\s+delete\s|call\s+db\.)"
+    r"|\)-\[|\]->|<-\["
+)
 
-@main.command(help="Run raw Cypher (read or write); one JSON object per record on stdout.")
-@click.argument("cypher")
+
+def looks_like_cypher(text: str) -> bool:
+    return re.search(CYPHER, text, re.IGNORECASE) is not None
+
+
+@main.command(
+    help="Run SQL on your kb (read or write; another's with --user, read only): one JSON object "
+    "per row on stdout, the rows a write touched on stderr. Tables: records, events, links "
+    "(docs/model.md); a parameter is %(K)s with -p K=V. One field of one record: kb show REF "
+    "--field F --json."
+)
+@click.argument("statement")
 @click.option(
     "-p",
     "--param",
     "params",
     multiple=True,
     metavar="K=V",
-    help="Query parameter; V is parsed as JSON when it is valid JSON, else a string. Repeatable.",
+    help="Query parameter %(K)s; V is parsed as JSON when it is valid JSON, else a string. "
+    "Repeatable.",
 )
+@click.option("--user", "user", metavar="HANDLE", help="Read HANDLE's kb instead (read only).")
 @pass_app
-def query(app: App, cypher: str, params: tuple[str, ...]) -> None:
-    """Run Cypher: one JSON object per record on stdout, update counters on stderr when any."""
-    parameters = parse_params(params)
-    try:
-        with app.driver() as driver, driver.session(database=db.DATABASE) as session:
-            result = session.run(cypher, parameters)
-            for record in result:
-                row = dict(zip(record.keys(), map(to_jsonable, record.values()), strict=True))
-                click.echo(json.dumps(row, ensure_ascii=False))
-            counters = result.consume().counters
-    except (Neo4jError, DriverError, ValueError) as exc:
-        raise click.ClickException(str(exc)) from exc
-    if counters.contains_updates:
-        click.echo(_counters_line(counters), err=True)
+def query(app: App, statement: str, params: tuple[str, ...], user: str | None) -> None:
+    """Run SQL: one JSON object per row on stdout, the rows touched on stderr when any."""
+    if looks_like_cypher(statement):
+        raise click.ClickException(
+            "kb query takes SQL now (PostgreSQL), not Cypher. One field of one record: kb show "
+            "REF --field F --json (REF an id, a slug or a key such as a ticket's). Tables: "
+            'records, events, links; e.g. kb query "SELECT id, title FROM records WHERE '
+            'external_id = %(k)s" -p k=KEY (docs/model.md)'
+        )
+    parameters = parse_params(params) or None
+    with cli_errors():
+        app.reading(user)
+        read_only = app.other is not None
+        with app.connect(app.other) as conn, db.transaction(conn, read_only=read_only) as tx:
+            tx.cur.execute(statement, parameters)  # type: ignore[arg-type]
+            rows = tx.cur.fetchall() if tx.cur.description else []
+            touched = tx.cur.rowcount if not tx.cur.description else 0
+    for row in rows:
+        click.echo(json.dumps({k: to_jsonable(v) for k, v in row.items()}, ensure_ascii=False))
+    if touched > 0:
+        click.echo(f"rows: {touched}", err=True)
 
 
 def parse_params(pairs: tuple[str, ...]) -> dict[str, Any]:
@@ -604,104 +597,57 @@ def parse_params(pairs: tuple[str, ...]) -> dict[str, Any]:
     return parameters
 
 
-def _counters_line(counters: Any) -> str:
-    names = (
-        "nodes_created",
-        "nodes_deleted",
-        "relationships_created",
-        "relationships_deleted",
-        "properties_set",
-        "labels_added",
-        "labels_removed",
-    )
-    parts = [
-        f"{n.replace('_', ' ')}: {getattr(counters, n)}" for n in names if getattr(counters, n)
-    ]
-    return ", ".join(parts)
-
-
-_TEMPORAL = (Date, DateTime, Time, Duration)
-
-
-def to_jsonable(value: Any) -> Any:
-    """Driver values (graph, temporal, containers) to plain JSON; unknown types via str()."""
-    for types, convert in _CONVERTERS:
-        if isinstance(value, types):
-            return convert(value)
-    if isinstance(value, str | int | float | bool) or value is None:
-        return value
-    return str(value)
-
-
-def _node(node: Node) -> dict[str, Any]:
-    return {
-        "labels": sorted(node.labels),
-        "element_id": node.element_id,
-        "properties": {k: to_jsonable(v) for k, v in node.items()},
-    }
-
-
-def _relationship(rel: Relationship) -> dict[str, Any]:
-    return {
-        "type": rel.type,
-        "element_id": rel.element_id,
-        "start": rel.start_node.element_id if rel.start_node else None,
-        "end": rel.end_node.element_id if rel.end_node else None,
-        "properties": {k: to_jsonable(v) for k, v in rel.items()},
-    }
-
-
-def _path(path: GraphPath) -> dict[str, Any]:
-    return {
-        "nodes": [_node(n) for n in path.nodes],
-        "relationships": [_relationship(r) for r in path.relationships],
-    }
-
-
 _CONVERTERS: tuple[tuple[Any, Callable[[Any], Any]], ...] = (
-    (Node, _node),
-    (Relationship, _relationship),
-    (GraphPath, _path),
-    (_TEMPORAL, lambda v: v.iso_format()),
+    ((str, int, float, bool, type(None)), lambda v: v),
+    ((dt.date, dt.datetime, dt.time), lambda v: v.isoformat()),
+    (dt.timedelta, lambda v: v.total_seconds()),
+    (Decimal, lambda v: int(v) if v == v.to_integral_value() else float(v)),
     (dict, lambda v: {k: to_jsonable(x) for k, x in v.items()}),
     ((list, tuple), lambda v: [to_jsonable(x) for x in v]),
 )
+
+
+def to_jsonable(value: Any) -> Any:
+    """Database values to plain JSON: dates and times as ISO text, numerics as numbers,
+    arrays and jsonb as they are; anything else via str()."""
+    for types, convert in _CONVERTERS:
+        if isinstance(value, types):
+            return convert(value)
+    return str(value)
 
 
 # --- backup / restore -------------------------------------------------------------------
 
 
 @main.command(
-    help="Stop the service, dump the database into [backup].dir, start it; prints the file."
+    help="Dump your database into [backup].dir (pg_dump, kb keeps running); prints the file."
 )
 @pass_app
 def backup(app: App) -> None:
-    """Stop, dump, start and wait for readiness; print the dump path."""
+    """Dump your own database; print the dump path."""
     with cli_errors():
-        target = service.backup(
-            app.runner, app.package(), app.paths, dt.date.today(), wait=app.wait
-        )
+        target = backup_mod.backup(app.runner, app.cfg, dt.date.today())
     app.emit({"file": str(target)}, str(target))
 
 
 @main.command(
-    help="Stop the service, dump the current database to [backup].dir/pre-restore-<date>.dump, "
-    "load FILE over it, start it. A failed load puts the pre-restore dump back."
+    help="Dump your database to [backup].dir/pre-restore-<date>.dump, then load FILE in place of "
+    "its tables in one transaction: a load that fails changes nothing."
 )
 @click.argument("file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @pass_app
 def restore(app: App, file: Path) -> None:
-    """Stop, safety dump, load FILE, start and wait for readiness; print what was restored."""
+    """Safety dump, load FILE, put the team's access back; print what was restored."""
     with cli_errors():
-        safety = service.restore(
+        safety = backup_mod.restore(
             app.runner,
-            app.package(),
-            app.paths,
+            app.cfg,
             file,
             today=dt.date.today(),
-            wait=app.wait,
             report=lambda line: click.echo(line, err=True),
         )
+        with app.connect() as conn:
+            db.bootstrap_schema(conn)
     # the safety path was already reported on stderr before the load
     app.emit({"restored": str(file), "pre_restore_dump": str(safety)}, f"restored {file}")
 
@@ -727,6 +673,35 @@ def scope_option(f: Callable[..., Any]) -> Callable[..., Any]:
     return click.option(
         "--scope", "scope_flag", help="View: S plus global; default: the cwd scope, else all."
     )(f)
+
+
+def user_option(f: Callable[..., Any]) -> Callable[..., Any]:
+    """``--user HANDLE``: read that developer's kb, read only (a ``HANDLE:`` before an id does
+    the same); their personal records are never visible."""
+
+    @click.option(
+        "--user",
+        "user",
+        metavar="HANDLE",
+        help="Read HANDLE's kb instead of yours (read only; HANDLE:ID does the same).",
+    )
+    @functools.wraps(f)
+    def wrapper(*args: Any, user: str | None, **kwargs: Any) -> Any:
+        if user:
+            app = click.get_current_context().find_object(App)
+            with cli_errors():
+                app.reading(user)
+        return f(*args, **kwargs)
+
+    return wrapper
+
+
+def ref_view(app: App, flag: str | None) -> list[str] | None:
+    """The view a record named by REF is looked up in: yours as kb show has always had it, every
+    scope another developer lets you see (their personal one never) unless --scope says."""
+    if app.other is None:
+        return view_scopes(app.cfg, flag)[0]
+    return [flag, "global"] if flag else None
 
 
 def parse_date(text: str, flag: str) -> dt.date:
@@ -817,7 +792,7 @@ def hidden_line(count: int) -> str:
 
 def record_line(rec: records.Record, extra: str = "") -> str:
     slug = f"  ({rec.slug})" if rec.slug else ""
-    return f"[{rec.id}] {records.display_title(rec)}{slug}{extra}"
+    return f"[{rid(rec.id)}] {records.display_title(rec)}{slug}{extra}"
 
 
 def emit_record(app: App, rec: records.Record, extra: str = "", **more: Any) -> None:
@@ -829,7 +804,7 @@ def stamp(at: dt.datetime | None) -> str:
 
 
 def touch_session(
-    tx: ManagedTransaction,
+    tx: Tx,
     current: records.Record | None,
     at: dt.datetime,
     *record_ids: int,
@@ -1074,7 +1049,7 @@ def add(
         tags.require_area(vocab, kind, unique_tags, "kb add")
         clean_summary = records.check_summary(summary)
 
-        def work(tx: ManagedTransaction) -> records.Record:
+        def work(tx: Tx) -> records.Record:
             current = app.current_session(tx, scopes, at)
             found = similar.find(
                 tx,
@@ -1156,7 +1131,7 @@ def append(app: App, ref: str, text: str, scope_flag: str | None) -> None:
     today = calendar.today(cfg)
     at = calendar.now(cfg)
 
-    def work(tx: ManagedTransaction) -> records.Record:
+    def work(tx: Tx) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
         records.read_only(rec, "append to")
         current = app.current_session(tx, scopes, at)
@@ -1311,7 +1286,7 @@ def edit(
             # the summary flag follows the body however the body was written
             changes["no_summary"] = not changes["body"].strip()
 
-        def work(tx: ManagedTransaction) -> records.Record:
+        def work(tx: Tx) -> records.Record:
             current = app.current_session(tx, scopes, at)
             records.add_event(
                 tx,
@@ -1334,40 +1309,89 @@ def edit(
 ShowRead = tuple[records.Record, list[records.Event], list[records.Link], list[int]]
 
 
-def _show_read(
-    app: App, work: Callable[[ManagedTransaction], ShowRead], ref: str, flag: str | None
-) -> ShowRead:
+def _show_read(app: App, work: Callable[[Tx], ShowRead], ref: str, flag: str | None) -> ShowRead:
     """``kb show``'s read; a decision record read, or a decision record key not found, is
-    followed by what is wrong with the copy of its scope (warn_decision_records)."""
+    followed by what is wrong with the copy of its scope (warn_decision_records). In your own
+    kb it is a write (a task's window bookkeeping runs on the way); in another's a plain read."""
     try:
         with cli_errors():
-            found = app.write(work)
+            found = app.read(work) if app.other is not None else app.write(work)
     except click.ClickException:
-        if records.ADR_KEY.match(ref.strip().upper()):
+        if app.other is None and records.ADR_KEY.match(ref.strip().upper()):
             warn_decision_records(app, resolve_scope(app.cfg, flag), "kb show")
         raise
     rec = found[0]
-    if rec.kind == "adr":
+    if rec.kind == "adr" and app.other is None:
         warn_decision_records(app, rec.scope, "kb show")
     return found
 
 
-@main.command(help="Header, schedule, urgency, body, links and the last 10 events.")
+def field_text(value: Any) -> str:
+    """One field as ``kb show --field`` prints it: text as it is, a list one item a line, a
+    date ISO, nothing for an empty one."""
+    if value is None:
+        return ""
+    if isinstance(value, list):
+        return "\n".join(str(v) for v in value)
+    if isinstance(value, dt.date | dt.datetime):
+        return value.isoformat()
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def show_fields(app: App, ref: str, scopes: list[str] | None, wanted: tuple[str, ...]) -> None:
+    """``kb show REF --field F ...``: the fields whole, one alone as it is, several as
+    ``F: value`` lines, an object of them under --json. A plain read: nothing is written."""
+    unknown = [f for f in wanted if f not in records.RECORD_COLUMNS]
+    if unknown:
+        raise click.BadParameter(
+            f"no field {unknown[0]!r}; one of {', '.join(sorted(records.RECORD_COLUMNS))}",
+            param_hint="--field",
+        )
+    with cli_errors():
+        rec = app.read(lambda tx: records.resolve(tx, ref, scopes))
+    values = {f: getattr(rec, f) for f in wanted}
+    if app.as_json:
+        app.emit({f: to_jsonable(v) for f, v in values.items()}, "")
+    elif len(wanted) == 1:
+        click.echo(field_text(values[wanted[0]]))
+    else:
+        click.echo("\n".join(f"{f}: {field_text(v)}" for f, v in values.items()))
+
+
+@main.command(
+    help="Header, schedule, urgency, body, links and the last 10 events. REF is an id, a slug, "
+    "a key (a ticket's, a decision record's) or HANDLE:REF in another developer's kb. --field F "
+    "prints only that field, whole (repeatable; --json gives an object of them)."
+)
 @click.argument("ref")
+@click.option(
+    "--field",
+    "wanted",
+    multiple=True,
+    metavar="F",
+    help="Only this field of the record: id, title, summary, body, brief, tags, external_id, ...",
+)
 @scope_option
+@user_option
 @json_option
 @pass_app
-def show(app: App, ref: str, scope_flag: str | None) -> None:
-    """Print one record; a task's window bookkeeping runs on the way."""
-    scopes, _ = view_scopes(app.cfg, scope_flag)
+def show(app: App, ref: str, wanted: tuple[str, ...], scope_flag: str | None) -> None:
+    """Print one record; a task's window bookkeeping runs on the way (your own kb only)."""
+    ref = app.ref(ref)
+    scopes = ref_view(app, scope_flag)
     cfg = app.cfg
     today = calendar.today(cfg)
     at = calendar.now(cfg)
+    if wanted:
+        show_fields(app, ref, scopes, wanted)
+        return
 
-    def work(tx: ManagedTransaction) -> ShowRead:
+    def work(tx: Tx) -> ShowRead:
         rec = records.resolve(tx, ref, scopes)
         events = records.events_of(tx, rec.id)
-        if rec.kind == "task":
+        if rec.kind == "task" and app.other is None:
             rec, events = records.settle_window(
                 tx, rec, events=events, today=today, cfg=cfg, at=at, session=app.session
             )
@@ -1402,7 +1426,7 @@ def show(app: App, ref: str, scope_flag: str | None) -> None:
         )
         return
     lines = [
-        f"[{rec.id}] {records.display_title(rec)}",
+        f"[{rid(rec.id)}] {records.display_title(rec)}",
         *([rec.summary] if rec.summary else []),
         f"kind: {rec.kind}  scope: {rec.scope}  slug: {rec.slug or '-'}  "
         f"tags: {', '.join(rec.tags) or '-'}  pinned: {rec.pin_level or 'no'}  "
@@ -1490,17 +1514,50 @@ def event_line(event: records.Event) -> str:
     return "  ".join(parts)
 
 
+# reciprocal rank fusion (kb search --team): a hit at rank r of one kb scores 1 / (RRF_K + r)
+RRF_K = 60
+
+
+@dataclass(frozen=True)
+class Hit:
+    """One search hit: whose kb (None: yours), the record, its score there and its rank."""
+
+    user: str | None
+    record: records.Record
+    score: float
+    rank: int
+
+    @property
+    def ref(self) -> str:
+        return f"{self.user}:{self.record.id}" if self.user else str(self.record.id)
+
+    @property
+    def rrf(self) -> float:
+        return 1 / (RRF_K + self.rank)
+
+
+def fuse(lists: list[list[Hit]], limit: int) -> list[Hit]:
+    """The hits of several kbs as one list by reciprocal rank fusion: every kb's first hit, then
+    every kb's second, ...; your own kb first among equals, then by handle."""
+    merged = [hit for hits in lists for hit in hits]
+    merged.sort(key=lambda h: (-h.rrf, h.user is not None, h.user or "", -h.score, h.record.id))
+    return merged[:limit]
+
+
 @main.command(
-    help="Full-text search over title, summary, body and a synced brief: Lucene syntax, and the "
-    "words as plain text when Lucene cannot parse them. It matches words, not meaning: put the "
+    help="Full-text search over title, summary, body and a synced brief: the words of QUERY, "
+    "BM25-ranked (Lucene's ranking, no query syntax). It matches words, not meaning: put the "
     "query and 2-3 rephrasings of it into one QUERY (synonyms, the words a title would use, an "
-    "identifier also written as words)."
+    "identifier also written as words). --user HANDLE searches another developer's kb, --team "
+    "yours and everyone's, merged."
 )
 @click.argument("query_text", metavar="QUERY")
 @click.option("--scope", "scope_flag")
 @click.option("--kind", type=click.Choice(records.KINDS))
 @click.option("--all", "include_archived", is_flag=True, help="Include archived records.")
 @click.option("--limit", default=20, show_default=True)
+@click.option("--team", is_flag=True, help="Every kb you can read, yours included, merged.")
+@user_option
 @json_option
 @pass_app
 def search(
@@ -1511,50 +1568,89 @@ def search(
     kind: str | None,
     include_archived: bool,
     limit: int,
+    team: bool,
 ) -> None:
-    """Lines ``[id] kind slug title  score``; the scope filter of today/index applies.
-
-    The query goes to Lucene as typed, so its syntax works; one Lucene rejects (a ``/``, an
-    unbalanced quote) is searched again with the special characters escaped.
-    """
+    """Lines ``[id] kind slug title  score``; the scope filter of today/index applies."""
     cfg = app.cfg
-    scopes, _label = view_scopes(cfg, scope_flag)
+    if team and app.other is not None:
+        raise click.UsageError("--team searches every kb, --user one: pick one")
+    if app.other is not None and scope_flag:
+        scopes: list[str] | None = [scope_flag, "global"]
+    else:
+        scopes, _label = view_scopes(cfg, scope_flag)
 
-    def run(text: str) -> list[tuple[records.Record, float]]:
-        return app.read(
-            lambda tx: records.search(
-                tx, text, scopes=scopes, kind=kind, include_archived=include_archived, limit=limit
-            )
+    def run(tx: Tx) -> list[tuple[records.Record, float]]:
+        return records.search(
+            tx, query_text, scopes=scopes, kind=kind, include_archived=include_archived, limit=limit
         )
 
-    plain = False
-    with cli_errors():
-        try:
-            hits = run(query_text)
-        except Neo4jError as exc:
-            if not records.is_parse_error(exc):
-                raise
-            click.echo("kb search: not valid Lucene syntax, searched as plain text", err=True)
-            plain = True
-            hits = run(records.lucene_escape(query_text))
-    app.emit(
-        {"hits": [{**r.to_json(), "score": s} for r, s in hits], "plain_text": plain},
-        "\n".join(
-            f"[{r.id}] {r.kind} {r.slug or '-'} {records.display_title(r)}  {s:.2f}"
-            for r, s in hits
-        ),
-    )
-    if kind == "adr":
+    if not team:
+        with cli_errors():
+            found = app.read(run)
+        hits = [Hit(app.other, r, s, i) for i, (r, s) in enumerate(found, 1)]
+    else:
+        hits = fuse(team_search(app, run), limit)
+    if app.as_json:
+        app.emit(
+            {
+                "hits": [
+                    {
+                        **h.record.to_json(),
+                        "score": h.score,
+                        **(
+                            {"user": h.user or cfg.server.user, "ref": h.ref, "rrf": h.rrf}
+                            if team
+                            else {}
+                        ),
+                    }
+                    for h in hits
+                ]
+            },
+            "",
+        )
+    elif hits:
+        click.echo(
+            "\n".join(
+                f"[{h.ref}] {h.record.kind} {h.record.slug or '-'} "
+                f"{records.display_title(h.record)}  "
+                + (f"{h.rrf:.4f}" if team else f"{h.score:.2f}")
+                for h in hits
+            )
+        )
+    if kind == "adr" and app.other is None:
         warn_decision_records(app, resolve_scope(cfg, scope_flag), "kb search")
+
+
+def team_search(
+    app: App, run: Callable[[Tx], list[tuple[records.Record, float]]]
+) -> list[list[Hit]]:
+    """*run* in your kb and in every other kb you may read; a kb that fails is named on stderr
+    and left out."""
+    me = app.cfg.server.user
+    with cli_errors(), app.connect() as conn, db.transaction(conn, read_only=True) as tx:
+        own = run(tx)
+        others = [db.handle_of(d) for d in db.team_databases(tx) if db.handle_of(d) != me]
+    lists = [[Hit(None, r, s, i) for i, (r, s) in enumerate(own, 1)]]
+    for handle in others:
+        try:
+            with app.connect(handle) as conn, db.transaction(conn, read_only=True) as tx:
+                found = run(tx)
+        except (*DB_ERRORS, OSError) as exc:
+            click.echo(f"kb search --team: {handle}: {db.first_line(exc)}", err=True)
+            continue
+        lists.append([Hit(handle, r, s, i) for i, (r, s) in enumerate(found, 1)])
+    return lists
 
 
 @main.command(help="Relationships of a record, grouped by type, with direction.")
 @click.argument("ref")
 @scope_option
+@user_option
 @json_option
 @pass_app
 def links(app: App, ref: str, scope_flag: str | None) -> None:
-    scopes, _ = view_scopes(app.cfg, scope_flag)
+    ref = app.ref(ref)
+    scopes = ref_view(app, scope_flag)
     with cli_errors():
         rec, found = app.read(lambda tx: _with_links(tx, ref, scopes))
     shown, hidden = split_links(found, scopes)
@@ -1568,7 +1664,7 @@ def links(app: App, ref: str, scope_flag: str | None) -> None:
 
 
 def _with_links(
-    tx: ManagedTransaction, ref: str, scopes: list[str] | None
+    tx: Tx, ref: str, scopes: list[str] | None
 ) -> tuple[records.Record, list[records.Link]]:
     rec = records.resolve(tx, ref, scopes)
     return rec, records.links_of(tx, rec.id)
@@ -1589,12 +1685,14 @@ def link_json(link: records.Link) -> dict[str, Any]:
 @click.argument("ref")
 @click.option("--depth", default=2, show_default=True, type=click.IntRange(1, 6))
 @scope_option
+@user_option
 @json_option
 @pass_app
 def graph(app: App, ref: str, depth: int, scope_flag: str | None) -> None:
-    scopes, _ = view_scopes(app.cfg, scope_flag)
+    ref = app.ref(ref)
+    scopes = ref_view(app, scope_flag)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, list[records.Link]]:
+    def work(tx: Tx) -> tuple[records.Record, list[records.Link]]:
         rec = records.resolve(tx, ref, scopes)
         return rec, records.graph_of(tx, rec.id, depth)
 
@@ -1624,12 +1722,14 @@ def graph(app: App, ref: str, depth: int, scope_flag: str | None) -> None:
 @click.argument("ref")
 @click.option("--limit", default=20, show_default=True)
 @scope_option
+@user_option
 @json_option
 @pass_app
 def log(app: App, ref: str, limit: int, scope_flag: str | None) -> None:
-    scopes, _ = view_scopes(app.cfg, scope_flag)
+    ref = app.ref(ref)
+    scopes = ref_view(app, scope_flag)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, list[records.Event]]:
+    def work(tx: Tx) -> tuple[records.Record, list[records.Event]]:
         rec = records.resolve(tx, ref, scopes)
         return rec, records.events_of(tx, rec.id, limit)
 
@@ -1656,7 +1756,7 @@ def done(app: App, ref: str, comment: str | None, scope_flag: str | None) -> Non
     today = calendar.today(cfg)
     at = calendar.now(cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, dt.date | None, bool]:
+    def work(tx: Tx) -> tuple[records.Record, dt.date | None, bool]:
         rec = records.resolve(tx, ref, scopes)
         records.read_only(rec, "change")
         if rec.kind != "task":
@@ -1689,7 +1789,7 @@ def skip(app: App, ref: str, scope_flag: str | None) -> None:
     today = calendar.today(cfg)
     at = calendar.now(cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, dt.date | None]:
+    def work(tx: Tx) -> tuple[records.Record, dt.date | None]:
         rec = records.resolve(tx, ref, scopes)
         records.read_only(rec, "change")
         current = app.current_session(tx, scopes, at)
@@ -1730,7 +1830,7 @@ def snooze(app: App, ref: str, until: str | None, scope_flag: str | None) -> Non
     else:
         target = parse_date(until, "UNTIL")
 
-    def work(tx: ManagedTransaction) -> records.Record:
+    def work(tx: Tx) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
         records.read_only(rec, "change")
         current = app.current_session(tx, scopes, at)
@@ -1790,7 +1890,7 @@ def standup(
         sources = odoo_sources_of_view(cfg, scopes, label)
 
         def work(
-            tx: ManagedTransaction,
+            tx: Tx,
         ) -> tuple[
             dict[str, dict[str, Any] | None], list[records.Assessment], list[records.Record]
         ]:
@@ -1811,7 +1911,7 @@ def standup(
             return statuses, rows, pending
 
         statuses, rows, pending = app.write(work)
-    except (click.ClickException, Neo4jError, DriverError, OSError, ValueError) as exc:
+    except (click.ClickException, *DB_ERRORS, OSError, ValueError) as exc:
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
         if app.as_json:
             click.echo(json.dumps({"error": message, "tasks": []}))
@@ -1914,7 +2014,7 @@ def next_(app: App, scope_flag: str | None, everything: bool) -> None:
 
 
 def due_notices(
-    tx: ManagedTransaction,
+    tx: Tx,
     scopes: list[str] | None,
     *,
     today: dt.date,
@@ -1958,7 +2058,7 @@ def notices_group(ctx: click.Context, scope_flag: str | None) -> None:
         rows = app.read(
             lambda tx: due_notices(tx, scopes, today=today, cfg=cfg, at=at, session=app.session)
         )
-    except (click.ClickException, Neo4jError, DriverError, OSError, ValueError) as exc:
+    except (click.ClickException, *DB_ERRORS, OSError, ValueError) as exc:
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
         if app.as_json:
             click.echo(json.dumps({"error": message, "count": 0, "ids": []}))
@@ -2016,7 +2116,7 @@ def notices_dismiss(app: App, ref: str, scope_flag: str | None) -> None:
     today = calendar.today(cfg)
     at = calendar.now(cfg)
 
-    def work(tx: ManagedTransaction) -> records.Record:
+    def work(tx: Tx) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
         if rec.kind != "task" or rec.sched != "once":
             what = f"a {rec.kind}" if rec.kind != "task" else f"a task on schedule {rec.sched}"
@@ -2048,7 +2148,7 @@ def why(app: App, ref: str, scope_flag: str | None) -> None:
     cfg = app.cfg
     today = calendar.today(cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, list[records.Event], list[int]]:
+    def work(tx: Tx) -> tuple[records.Record, list[records.Event], list[int]]:
         rec = records.resolve(tx, ref, scopes)
         if rec.kind != "task":
             raise records.RecordError(f"[{rec.id}] is a {rec.kind}; why applies to tasks")
@@ -2081,7 +2181,7 @@ def archive(app: App, ref: str, reason: str, scope_flag: str | None) -> None:
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, bool]:
+    def work(tx: Tx) -> tuple[records.Record, bool]:
         rec = records.resolve(tx, ref, scopes)
         records.read_only(rec, "retire or supersede")
         if rec.archived_at is not None:
@@ -2109,7 +2209,7 @@ def supersede(app: App, old: str, new: str, scope_flag: str | None) -> None:
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, records.Record]:
+    def work(tx: Tx) -> tuple[records.Record, records.Record]:
         old_rec, new_rec = records.resolve(tx, old, scopes), records.resolve(tx, new, scopes)
         records.read_only(old_rec, "supersede")
         current = app.current_session(tx, scopes, at)
@@ -2147,11 +2247,12 @@ def merge(app: App, dup: str, keep: str, scope_flag: str | None) -> None:
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, records.Record, int]:
+    def work(tx: Tx) -> tuple[records.Record, records.Record, int]:
         dup_rec, keep_rec = records.resolve(tx, dup, scopes), records.resolve(tx, keep, scopes)
         if dup_rec.id == keep_rec.id:
             raise records.RecordError("DUP and KEEP are the same record")
         records.read_only(dup_rec, "retire or supersede")
+        records.check_mergeable(dup_rec, keep_rec)
         current = app.current_session(tx, scopes, at)
         sid = app.stamp_of(current)
         moved = records.move_edges_and_events(tx, dup_rec, keep_rec)
@@ -2187,7 +2288,7 @@ def link(app: App, a: str, rel_type: str, b: str, scope_flag: str | None) -> Non
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, records.Record, str, bool, list[int]]:
+    def work(tx: Tx) -> tuple[records.Record, records.Record, str, bool, list[int]]:
         rel = records.check_rel_type(rel_type)
         rec_a, rec_b = records.resolve(tx, a, scopes), records.resolve(tx, b, scopes)
         created, displaced = records.link(tx, rec_a, rel, rec_b, at)
@@ -2228,7 +2329,7 @@ def unlink(app: App, a: str, rel_type: str, b: str, scope_flag: str | None) -> N
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, records.Record, str, int]:
+    def work(tx: Tx) -> tuple[records.Record, records.Record, str, int]:
         rel = records.check_rel_type(rel_type)
         rec_a, rec_b = records.resolve(tx, a, scopes), records.resolve(tx, b, scopes)
         removed = records.unlink(tx, rec_a, rel, rec_b)
@@ -2266,7 +2367,7 @@ def promote(app: App, ref: str, key: str, scope_flag: str | None) -> None:
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
 
-    def work(tx: ManagedTransaction) -> records.Record:
+    def work(tx: Tx) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
         records.read_only(rec, "change")
         if rec.kind != "task":
@@ -2296,7 +2397,7 @@ def set_pin(
     scopes, _ = view_scopes(app.cfg, scope_flag)
     at = calendar.now(app.cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, dict[str, Any], bool]:
+    def work(tx: Tx) -> tuple[records.Record, dict[str, Any], bool]:
         rec = records.resolve(tx, ref, scopes)
         if level is not None and rec.kind == "task":
             raise records.RecordError(f"[{rec.id}] is a task; pin is for non-task kinds")
@@ -2386,7 +2487,7 @@ def own_session_scopes(
 
 
 def resolve_session(
-    tx: ManagedTransaction,
+    tx: Tx,
     app: App,
     session_id: str | None,
     scopes: list[str] | None,
@@ -2445,7 +2546,7 @@ def session_open(
     today = calendar.today(cfg)
     at = calendar.now(cfg)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, str]:
+    def work(tx: Tx) -> tuple[records.Record, str]:
         rec = records.session_by_id(tx, session_id, own_session_scopes(app, session_id, scopes))
         if rec is not None and rec.closed_at is None:
             if hint is not None and hint != rec.title_hint:
@@ -2513,7 +2614,7 @@ def session_close(
     at = calendar.now(app.cfg)
     text = read_body(body, body_file)
 
-    def work(tx: ManagedTransaction) -> tuple[records.Record, str]:
+    def work(tx: Tx) -> tuple[records.Record, str]:
         rec = resolve_session(tx, app, session_id, scopes, at)
         # the session doing the closing, which is null when a person closes one by hand
         sid = app.stamp_of(app.current_session(tx, scopes, at))
@@ -2578,7 +2679,7 @@ def session_note(
     if not note.strip():
         raise click.UsageError("the note is empty")
 
-    def work(tx: ManagedTransaction) -> records.Record:
+    def work(tx: Tx) -> records.Record:
         rec = resolve_session(tx, app, session_id, scopes, at)
         records.add_event(
             tx,
@@ -2628,7 +2729,7 @@ def session_list(app: App, *, scope_flag: str | None, limit: int, open_only: boo
     scopes, _ = view_scopes(app.cfg, scope_flag)
 
     def work(
-        tx: ManagedTransaction,
+        tx: Tx,
     ) -> tuple[list[records.Record], dict[int, tuple[int, int]]]:
         rows = records.sessions(tx, scopes, limit=limit, open_only=open_only)
         return rows, records.session_link_counts(tx, [r.id for r in rows])
@@ -2733,7 +2834,7 @@ def _sync_source(
         fetched = sync_odoo.fetch(source, password, known)
         rows = fetched.tasks
 
-        def work(tx: ManagedTransaction) -> tuple[sync_odoo.SyncResult, int | None]:
+        def work(tx: Tx) -> tuple[sync_odoo.SyncResult, int | None]:
             previous = sync_odoo.read_status(tx, name) or {}
             result = sync_odoo.upsert(tx, fetched.tasks, cfg, source, at=at, session=app.session)
             if fetched.decisions is not None:
@@ -2761,8 +2862,7 @@ def _sync_source(
     except (
         sync_odoo.SyncError,
         click.ClickException,
-        Neo4jError,
-        DriverError,
+        *DB_ERRORS,
         OSError,
         ValueError,
     ) as exc:
@@ -2782,7 +2882,7 @@ def _record_sync_failure(
     app: App, source: str, at: dt.datetime, error: str, count: int | None
 ) -> None:
     """Meta ok=false with the error; ``count`` only when the rows were fetched. Best effort."""
-    with contextlib.suppress(click.ClickException, Neo4jError, DriverError, OSError, ValueError):
+    with contextlib.suppress(click.ClickException, *DB_ERRORS, OSError, ValueError):
         app.write(
             lambda tx: sync_odoo.write_meta(tx, source, at, ok=False, error=error, count=count)
         )
@@ -2858,7 +2958,7 @@ def _sync_git_source(
         fetched = sync_git.fetch(cfg, source)
         ref = fetched.ref
 
-        def work(tx: ManagedTransaction) -> tuple[adr.Result | None, glossary.Result | None]:
+        def work(tx: Tx) -> tuple[adr.Result | None, glossary.Result | None]:
             decisions = terms = None
             if fetched.files is not None:
                 decisions = sync_git.upsert(
@@ -2887,16 +2987,13 @@ def _sync_git_source(
     except (
         sync_git.SyncError,
         click.ClickException,
-        Neo4jError,
-        DriverError,
+        *DB_ERRORS,
         OSError,
         ValueError,
     ) as exc:
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
         if not dry_run:
-            with contextlib.suppress(
-                click.ClickException, Neo4jError, DriverError, OSError, ValueError
-            ):
+            with contextlib.suppress(click.ClickException, *DB_ERRORS, OSError, ValueError):
                 app.write(lambda tx: sync_git.write_meta(tx, name, at, ok=False, error=message))
         click.echo(f"kb sync {head}: {message}", err=True)
         return None, {**tag, "error": message}
@@ -3028,7 +3125,7 @@ def index(app: App, scope_flag: str | None, budget: int | None, kinds: str) -> N
         "read with kb show <id|slug>, search with kb search (the query plus 2-3 rephrasings)"
     )
 
-    def work(tx: ManagedTransaction) -> tuple[int, list[records.Record], list[records.Record]]:
+    def work(tx: Tx) -> tuple[int, list[records.Record], list[records.Record]]:
         return (
             records.count_records(tx),
             records.pinned(tx, scopes, kind_list),
@@ -3037,7 +3134,7 @@ def index(app: App, scope_flag: str | None, budget: int | None, kinds: str) -> N
 
     try:
         total, pins, recents = app.read(work)
-    except (click.ClickException, Neo4jError, DriverError, OSError, ValueError) as exc:
+    except (click.ClickException, *DB_ERRORS, OSError, ValueError) as exc:
         failed(exc.message if isinstance(exc, click.ClickException) else str(exc), header)
         return
     # (line, section, record) so the budget cuts the JSON exactly where it cuts the text
@@ -3172,6 +3269,7 @@ def shared_tags(rec: records.Record, wanted: list[str]) -> list[str]:
 )
 @click.argument("ref")
 @scope_option
+@user_option
 @json_option
 @pass_app
 def context(app: App, ref: str, scope_flag: str | None) -> None:
@@ -3179,10 +3277,11 @@ def context(app: App, ref: str, scope_flag: str | None) -> None:
     shared types; bodies are read on demand with kb show. A type pulls knowledge only: a rule
     about a kind of work (a migration, a data fix) reaches a task in any module doing it."""
     cfg = app.cfg
-    scopes, _ = view_scopes(cfg, scope_flag)
+    ref = app.ref(ref)
+    scopes = ref_view(app, scope_flag)
 
     def work(
-        tx: ManagedTransaction,
+        tx: Tx,
     ) -> tuple[records.Record, list[str], list[str], list[records.Record], list[records.Record]]:
         rec = records.resolve(tx, ref, scopes)
         vocab = tags.load(cfg, rec.scope)
@@ -3212,14 +3311,14 @@ def context(app: App, ref: str, scope_flag: str | None) -> None:
     tasks.sort(key=lambda t: (-len(shared_tags(t, areas)), t.id))
 
     def knowledge_line(k: records.Record) -> str:
-        text = f"  [{k.id}] {k.kind} {records.display_title(k)}"
+        text = f"  [{rid(k.id)}] {k.kind} {records.display_title(k)}"
         return text + (f" — {k.summary}" if k.summary else "")
 
     lines = [record_line(rec), f"areas: {', '.join(areas)}"]
     lines += [f"types: {', '.join(types)}"] if types else []
     lines += [f"knowledge ({len(knowledge)}):"]
     lines += [knowledge_line(k) for k in knowledge]
-    lines += [f"open tasks ({len(tasks)}):", *(f"  [{t.id}] {t.title}" for t in tasks)]
+    lines += [f"open tasks ({len(tasks)}):", *(f"  [{rid(t.id)}] {t.title}" for t in tasks)]
     app.emit(
         {
             "id": rec.id,
@@ -3251,7 +3350,8 @@ def context(app: App, ref: str, scope_flag: str | None) -> None:
     )
     # a scope that keeps no decision records says nothing here; kb adr check and an ADR search
     # name that case
-    warn_decision_records(app, rec.scope, "kb context", configured_only=True)
+    if app.other is None:
+        warn_decision_records(app, rec.scope, "kb context", configured_only=True)
 
 
 # --- decision records -------------------------------------------------------------------
@@ -3270,7 +3370,7 @@ def warn_decision_records(
     now = calendar.now(cfg)
     try:
         found = app.read(lambda tx: adr_check.check(tx, cfg, scope, now))
-    except Neo4jError, DriverError, OSError, ValueError:
+    except (*DB_ERRORS, OSError, ValueError):
         return
     if configured_only and not found.configured:
         return
@@ -3352,7 +3452,7 @@ def consolidate_cmd(app: App, scope_flag: str | None) -> None:
 # --- migrate ----------------------------------------------------------------------------
 
 
-@main.group(help="One-off imports from the old memory files.")
+@main.group(help="The one-time move from the local Neo4j store into your database.")
 def migrate_group() -> None:
     """Group for the migrate subcommands."""
     pass
@@ -3361,180 +3461,201 @@ def migrate_group() -> None:
 main.add_command(migrate_group, "migrate")
 
 
-@migrate_group.command("state", help="state.md items -> Task records with their ids kept.")
-@click.argument("file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--scope", "scope_flag", required=True)
-@click.option("--dry-run", is_flag=True, help="Print the plan, write nothing.")
-@click.option(
-    "--counter",
-    type=click.IntRange(min=0),
-    help="Set the Counter to N afterwards (N >= the highest item id); default: raise only.",
-)
-@json_option
-@pass_app
-def migrate_state(
-    app: App, file: Path, scope_flag: str | None, dry_run: bool, counter: int | None
-) -> None:
-    cfg = app.cfg
-    scope = check_scope(cfg, scope_flag or "")
-    items = migrate.parse(file.read_text())
-    if not items:
-        click.echo(f"{file}: no state items found")
-        return
-    with cli_errors():
-        if dry_run:
-
-            def plan_existing(tx: ManagedTransaction) -> set[int]:
-                migrate.check_counter(tx, items, counter)
-                return {i.id for i in items if records.exists(tx, i.id)}
-
-            existing = app.read(plan_existing)
-            plan = [
-                migrate.plan_line(i) + ("  (exists, skip)" if i.id in existing else "")
-                for i in items
-            ]
-            closed = sum(1 for i in items if i.closed_on and i.id not in existing)
-            fresh = sum(1 for i in items if i.id not in existing)
-            summary = f"would create {fresh} tasks ({closed} closed), skip {len(existing)}"
-            if counter is not None:
-                summary += f"; counter set to {counter}"
-            app.emit(
-                {"plan": plan, "would_create": fresh, "closed": closed, "skip": sorted(existing)},
-                "\n".join([*plan, summary]),
-            )
-            return
-        report = app.write(
-            lambda tx: migrate.apply(tx, items, scope, cfg, session=app.session, counter=counter)
-        )
-    app.emit(report.to_json(), report.summary())
-
-
-@migrate_group.command("nodes", help="Markdown memory nodes -> records; [[wikilinks]] -> RELATED.")
-@click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option("--scope", "scope_flag", required=True, help="Default scope of every node.")
-@click.option(
-    "--scope-file",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Per-node scopes: lines 'slug scope', # comments.",
-)
-@click.option("--dry-run", is_flag=True, help="Print the plan and the report, write nothing.")
-@click.option(
-    "--report",
-    "report_file",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Write the markdown report here instead of stdout.",
-)
-@json_option
-@pass_app
-def migrate_nodes_cmd(
-    app: App,
-    *,
-    directory: Path,
-    scope_flag: str,
-    scope_file: Path | None,
-    dry_run: bool,
-    report_file: Path | None,
-) -> None:
-    """Every scope is checked before anything is written; one write transaction for the run."""
-    cfg = app.cfg
-    default_scope = check_scope(cfg, scope_flag)
-    at = calendar.now(cfg)
-    with cli_errors():
-        if report_file is not None and not report_file.parent.is_dir():
-            raise FileNotFoundError(errno.ENOENT, "no such directory", str(report_file.parent))
-        nodes, no_frontmatter = migrate_nodes.load_dir(directory, cfg, at)
-        overrides = migrate_nodes.read_scope_file(scope_file) if scope_file else {}
-    for slug, scope in overrides.items():
-        if scope not in scope_names(cfg):
-            raise click.BadParameter(
-                f"{slug}: unknown scope {scope!r}; one of {', '.join(scope_names(cfg))}",
-                param_hint="--scope-file",
-            )
-    unknown = sorted(set(overrides) - {n.slug for n in nodes})
-    if unknown:
-        click.echo(
-            f"scope file: {len(unknown)} slugs not in {directory}: {', '.join(unknown)}", err=True
-        )
-    if not nodes and not no_frontmatter:
-        click.echo(f"{directory}: no node files found")
-        return
-    scopes = {n.slug: overrides.get(n.slug, default_scope) for n in nodes}
-    with cli_errors():
-        if dry_run:
-            plan = app.read(lambda tx: migrate_nodes.resolve(tx, nodes, scopes, no_frontmatter))
-            report = plan.report()
-            text = [*(plan.line(n) for n in plan.nodes), "", report.markdown(), ""]
-            app.emit(
-                {"plan": [plan.line(n) for n in plan.nodes], **report.to_json()},
-                "\n".join([*text, report.summary(dry_run=True)]),
-            )
-            return
-
-        def work(tx: ManagedTransaction) -> migrate_nodes.Report:
-            plan = migrate_nodes.resolve(tx, nodes, scopes, no_frontmatter)
-            return migrate_nodes.apply(tx, plan, session=app.session, at=at)
-
-        report = app.write(work)
-    emit_report(app, report, report_file)
-
-
-def emit_report(
-    app: App, report: migrate_nodes.Report | migrate_journal.Report, report_file: Path | None
-) -> None:
-    """The markdown report into ``--report FILE`` (the summary on stdout), else both on stdout."""
-    if report_file is not None:
-        try:
-            report_file.write_text(report.markdown() + "\n")
-        except OSError as exc:
-            # the records are in; say so before failing on the file
-            app.emit(report.to_json(), report.summary())
-            raise click.ClickException(f"report not written: {exc}") from exc
-        app.emit(report.to_json(), report.summary())
-    else:
-        app.emit(report.to_json(), f"{report.markdown()}\n\n{report.summary()}")
-
-
 @migrate_group.command(
-    "journal", help="Journal day files -> Session records; [ID] and [[slug]] mentions -> edges."
+    "neo4j",
+    help="Copy every record, event, link and meta of your local Neo4j kb into your database on "
+    "the server, and check the counts per kind and link type before the commit. Neo4j is only "
+    "read; what was read is kept as a JSON export in [backup].dir. Safe to run again: what is "
+    "here already is left alone.",
 )
-@click.argument("directory", type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option("--scope", "scope_flag", required=True, help="Scope of every session.")
-@click.option("--dry-run", is_flag=True, help="Print the plan and the report, write nothing.")
 @click.option(
-    "--report",
-    "report_file",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="Write the markdown report here instead of stdout.",
+    "--bolt-port",
+    type=int,
+    help="Default: the old config's [neo4j] bolt_port, else 7687.",
 )
+@click.option(
+    "--auth-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="neo4j:<password>; default ~/.config/kb/neo4j-auth (absent: no auth).",
+)
+@click.option(
+    "--from-export",
+    "export_file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Read the JSON export of an earlier run instead of Neo4j.",
+)
+@click.option("--dry-run", is_flag=True, help="Read, copy and check, then roll back.")
 @json_option
 @pass_app
-def migrate_journal_cmd(
-    app: App, *, directory: Path, scope_flag: str, dry_run: bool, report_file: Path | None
+def migrate_neo4j_cmd(
+    app: App,
+    bolt_port: int | None,
+    auth_file: Path | None,
+    export_file: Path | None,
+    dry_run: bool,
 ) -> None:
-    """One write transaction for the run; the link pass covers sessions migrated earlier."""
     cfg = app.cfg
-    scope = check_scope(cfg, scope_flag)
     with cli_errors():
-        if report_file is not None and not report_file.parent.is_dir():
-            raise FileNotFoundError(errno.ENOENT, "no such directory", str(report_file.parent))
-        blocks, skipped_files = migrate_journal.load_dir(directory, cfg)
-    if not blocks:
-        click.echo(f"{directory}: no session blocks found")
-        return
-    with cli_errors():
-        if dry_run:
-            plan = app.read(lambda tx: migrate_journal.resolve(tx, blocks, skipped_files, cfg))
-            report = plan.report()
-            text = [*(plan.line(b) for b in blocks), "", report.markdown(), ""]
-            app.emit(
-                {"plan": [plan.line(b) for b in blocks], **report.to_json()},
-                "\n".join([*text, report.summary(dry_run=True)]),
+        if export_file is not None:
+            store = migrate_neo4j.read_export(export_file)
+            export = None
+        else:
+            port = bolt_port or int(
+                cfg.legacy_neo4j.get("bolt_port", migrate_neo4j.DEFAULT_BOLT_PORT)
             )
-            return
+            auth = migrate_neo4j.read_auth(auth_file or app.home / ".config" / "kb" / "neo4j-auth")
+            store = migrate_neo4j.read_neo4j(port, auth)
+            export = migrate_neo4j.export_target(cfg.backup.dir, dt.date.today())
+            backup_mod.private_mkdir(cfg.backup.dir)
+            migrate_neo4j.write_export(store, export)
 
-        def work(tx: ManagedTransaction) -> migrate_journal.Report:
-            plan = migrate_journal.resolve(tx, blocks, skipped_files, cfg)
-            return migrate_journal.apply(tx, plan, scope=scope, session=app.session)
+        class _Rollback(Exception):  # noqa: N818 - carries the report out of the transaction
+            def __init__(self, report: migrate_neo4j.Report) -> None:
+                super().__init__("dry run")
+                self.report = report
 
-        report = app.write(work)
-    emit_report(app, report, report_file)
+        def work(tx: Tx) -> migrate_neo4j.Report:
+            report = migrate_neo4j.apply(tx, store)
+            if dry_run:
+                raise _Rollback(report)
+            return report
+
+        try:
+            report = app.write(work)
+        except _Rollback as planned:
+            report = planned.report
+        if not dry_run and report.inserted:
+            # thousands of rows at once: fresh statistics and visibility for the search's plans
+            with app.connect() as conn:
+                conn.autocommit = True
+                conn.execute("VACUUM (ANALYZE) records, events, links, postings, field_lengths")
+    report.export = str(export) if export else None
+    lines = report.lines()
+    if dry_run:
+        lines.append("dry run: rolled back, nothing written")
+    app.emit({**report.to_json(), "dry_run": dry_run}, "\n".join(lines))
+
+
+# --- admin ------------------------------------------------------------------------------
+
+
+@main.group(
+    "admin",
+    help="The team server's developers, as kb_admin (the server's admin runs these): a role and "
+    "a database per developer. Connects to [server] host as kb_admin with the password in "
+    "~/.config/kb/admin-auth (or --password-file).",
+)
+@click.option(
+    "--password-file",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="kb_admin's password, one line; default ~/.config/kb/admin-auth.",
+)
+@click.option(
+    "--host",
+    help="The server, when the config has none yet (the admin's first add-user is their own).",
+)
+@click.pass_context
+def admin_group(ctx: click.Context, password_file: Path | None, host: str | None) -> None:
+    """Group for the admin subcommands."""
+    ctx.meta["admin_password_file"] = password_file
+    ctx.meta["admin_host"] = host
+
+
+def admin_server(app: App) -> Server:
+    """[server] of the config, with the group's --host when given."""
+    host = click.get_current_context().meta.get("admin_host")
+    server = app.cfg.server
+    return dataclasses.replace(server, host=host) if host else server
+
+
+def admin_connection(app: App) -> psycopg.Connection[Any]:
+    """kb_admin's connection to the server's maintenance database, autocommit."""
+    ctx = click.get_current_context()
+    path = ctx.meta.get("admin_password_file") or app.home / ".config" / "kb" / "admin-auth"
+    password = db.read_password(path)
+    if password is None:
+        raise click.ClickException(f"no {path}: kb_admin's password, one line, 0600")
+    server = admin_server(app)
+    if not server.host:
+        raise click.ClickException("no kb server configured: kb admin --host HOST, or kb-setup")
+    params = db.conninfo(server, user=db.ADMIN_ROLE, dbname="postgres", password=password)
+    try:
+        return psycopg.connect(**params, autocommit=True, row_factory=psycopg.rows.dict_row)
+    except psycopg.OperationalError as exc:
+        raise click.ClickException(
+            f"kb server {db.describe(server)}: {db.first_line(exc)}"
+        ) from exc
+
+
+@admin_group.command(
+    "add-user",
+    help="A login role kb_HANDLE in kb_team and the database kb_HANDLE it owns, schema and the "
+    "team's read access in place. Prints the password once: hand it over in person.",
+)
+@click.argument("handle")
+@json_option
+@pass_app
+def admin_add_user(app: App, handle: str) -> None:
+    server = admin_server(app)
+
+    def connect_as(user: str, dbname: str, password: str) -> psycopg.Connection[Any]:
+        return psycopg.connect(
+            **db.conninfo(server, user=user, dbname=dbname, password=password), autocommit=True
+        )
+
+    with cli_errors():
+        db.check_handle(handle)
+        with admin_connection(app) as conn:
+            made = admin.add_user(conn, handle, connect_as=connect_as)
+    host = server.host
+    lines = [
+        f"role:      {made.role} (in {db.TEAM_ROLE}: reads every other kb, writes only its own)",
+        f"database:  {made.database}",
+        f"password:  {made.password}",
+        "",
+        "Hand the password over in person; it is stored nowhere. On their machine:",
+        f"  kb-setup --host {host} --user {handle}   (asks for the password)",
+        *(f"note: {n}" for n in made.notes),
+    ]
+    app.emit(
+        {
+            "handle": made.handle,
+            "role": made.role,
+            "database": made.database,
+            "password": made.password,
+            "notes": made.notes,
+        },
+        "\n".join(lines),
+    )
+
+
+@admin_group.command(
+    "remove-user",
+    help="kb_HANDLE can no longer log in and its open sessions end; its database stays, read by "
+    "the team, written by nobody.",
+)
+@click.argument("handle")
+@json_option
+@pass_app
+def admin_remove_user(app: App, handle: str) -> None:
+    with cli_errors():
+        db.check_handle(handle)
+        if handle == app.cfg.server.user:
+            raise click.ClickException("that is you: remove yourself from another admin's machine")
+        with admin_connection(app) as conn:
+            done = admin.remove_user(conn, handle)
+    app.emit({"handle": handle, "done": done}, "\n".join(done))
+
+
+@admin_group.command("users", help="Every developer: role, whether it can log in, its database.")
+@json_option
+@pass_app
+def admin_users(app: App) -> None:
+    with cli_errors(), admin_connection(app) as conn:
+        found = admin.users(conn)
+    lines = [
+        f"{u['role']:<24} {'login' if u['login'] else 'removed':<8} "
+        f"{'database' if u['database'] else 'no database'}"
+        for u in found
+    ]
+    app.emit({"users": found}, "\n".join(lines))

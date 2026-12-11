@@ -8,7 +8,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner, Result
 
-from kb import sync_git
+from conftest import present
+from kb import db, sync_git
 from kb.cli import main
 from kb.consolidate import CONDENSE_BYTES
 
@@ -46,22 +47,21 @@ def commit(repo: Path, files: dict[str, str | None], message: str) -> None:
 
 
 def decisions(kb_env) -> dict[str, dict[str, Any]]:
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (r:Record:Adr) OPTIONAL MATCH (e:Event)-[:ON]->(r) WITH r, e ORDER BY e.at, e.seq "
-        "RETURN r, collect(e.kind) AS kinds, collect(e.note) AS notes",
-        database_="neo4j",
+    rows = kb_env.sql(
+        "SELECT r.*, (SELECT array_agg(e.kind ORDER BY e.at, e.id) FROM events e "
+        "WHERE e.record_id = r.id) AS kinds, (SELECT array_agg(e.note ORDER BY e.at, e.id) "
+        "FILTER (WHERE e.note IS NOT NULL) FROM events e WHERE e.record_id = r.id) AS notes "
+        "FROM records r WHERE r.kind = 'adr'"
     )
-    return {
-        r["r"]["external_id"]: {**dict(r["r"]), "kinds": r["kinds"], "notes": r["notes"]}
-        for r in rows
-    }
+    return {r["external_id"]: present(r) for r in rows}
 
 
 def edges(kb_env, rel: str) -> set[tuple[str, str, str | None]]:
-    rows, _, _ = kb_env.driver.execute_query(
-        f"MATCH (a:Record:Adr)-[l:{rel}]->(b:Record:Adr) "
-        "RETURN a.external_id AS a, b.external_id AS b, l.origin AS origin",
-        database_="neo4j",
+    rows = kb_env.sql(
+        "SELECT a.external_id AS a, b.external_id AS b, l.origin FROM links l "
+        "JOIN records a ON a.id = l.a JOIN records b ON b.id = l.b "
+        "WHERE l.type = %(rel)s AND a.kind = 'adr' AND b.kind = 'adr'",
+        rel=rel,
     )
     return {(r["a"], r["b"], r["origin"]) for r in rows}
 
@@ -254,10 +254,8 @@ def test_a_checkout_without_origin_head_fails_alone_and_exits_0(kb_env) -> None:
 
 
 def git_status(kb_env, source: str = "repo") -> dict[str, Any] | None:
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (m:Meta {name: $name}) RETURN m", name=f"git_sync:{source}", database_="neo4j"
-    )
-    return dict(rows[0]["m"]) if rows else None
+    with db.transaction(kb_env.conn) as tx:
+        return db.get_meta(tx, f"git_sync:{source}")
 
 
 def test_a_git_sync_keeps_its_status_and_kb_adr_check_reads_it(kb_env, repo: Path) -> None:
@@ -278,7 +276,7 @@ def test_a_git_sync_keeps_its_status_and_kb_adr_check_reads_it(kb_env, repo: Pat
         == f"decision records available: {live} of proj\n"
     )
     # records synced by a kb that kept no git status: a copy of unknown age, read on
-    kb_env.driver.execute_query("MATCH (m:Meta {name: 'git_sync:repo'}) DELETE m")
+    kb_env.sql("DELETE FROM meta WHERE name = 'git_sync:repo'")
     assert kb("adr", "check", "--scope", "proj").output == (
         "decision records may be out of date: the git source repo has no sync status yet, so "
         "the age of the copy kb holds is unknown. Fix: kb sync git\n"
@@ -380,12 +378,10 @@ def test_kb_mode_issues_keys_and_takes_draft_and_state(kb_env) -> None:
     renamed = kb_json("edit", "PRJ-ADR-3", "--title", "Graph, second take", "--scope", "proj")
     assert renamed["title"] == "PRJ-ADR-3 Graph, second take"
     # a number is never issued twice, a record removed by hand included
-    kb_env.driver.execute_query(
-        "MATCH (r:Record {external_id: 'PRJ-ADR-3'}) DETACH DELETE r", database_="neo4j"
-    )
+    kb_env.sql("DELETE FROM records WHERE external_id = 'PRJ-ADR-3'")
     fourth = kb_json("add", "Another one", "--kind", "adr", "--scope", "proj", "--tag", "demo")
     assert fourth["external_id"] == "PRJ-ADR-4"
-    found = kb("search", "graph OR another", "--kind", "adr", "--scope", "proj").output
+    found = kb("search", "graph another", "--kind", "adr", "--scope", "proj").output
     assert "PRJ-ADR-4 Another one" in found and "PRJ-ADR-1" not in found
 
 

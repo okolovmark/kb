@@ -37,10 +37,7 @@ def log(ref: str) -> list[dict[str, Any]]:
 
 def stored_level(kb_env, rid: int) -> Any:
     """The property as written, before the read turns a missing one into normal."""
-    records, _, _ = kb_env.driver.execute_query(
-        "MATCH (r:Record {id: $id}) RETURN r.pin_level AS level", id=rid, database_="neo4j"
-    )
-    return records[0]["level"]
+    return kb_env.value("SELECT pin_level FROM records WHERE id = %(id)s", id=rid)
 
 
 # --- pin / unpin ------------------------------------------------------------------------
@@ -135,9 +132,7 @@ def test_pin_refuses_a_task_and_respects_the_view(kb_env, monkeypatch) -> None:
 def test_a_record_pinned_before_the_levels_counts_as_normal(kb_env) -> None:
     rec = add("Read the code before the fix", "--kind", "feedback")
     rid = str(rec["id"])
-    kb_env.driver.execute_query(
-        "MATCH (r:Record {id: $id}) REMOVE r.pin_level", id=rec["id"], database_="neo4j"
-    )
+    kb_env.sql("UPDATE records SET pin_level = NULL WHERE id = %(id)s", id=rec["id"])
     assert stored_level(kb_env, rec["id"]) is None
     assert kb_json("show", rid)["pin_level"] == "normal"
     assert kb_json("index", "--scope", "proj")["pinned"][0]["pin_level"] == "normal"
@@ -232,12 +227,14 @@ def test_index_json_carries_the_pin_level() -> None:
 
 def test_index_json_reports_an_unreachable_store(tmp_path, monkeypatch) -> None:
     config = tmp_path / "closed.toml"
-    config.write_text("[neo4j]\nbolt_port = 1\n")
+    config.write_text(
+        '[server]\nhost = "127.0.0.1"\nport = 1\nuser = "mark"\nsslmode = "disable"\n'
+        f'password_file = "{tmp_path / "none"}"\n'
+    )
     monkeypatch.setenv("KB_CONFIG", str(config))
-    monkeypatch.setenv("KB_NEO4J_AUTH", str(tmp_path / "none"))
     data = json.loads(kb("--json", "index").stdout)
     assert data["pinned"] == [] and data["recent"] == []
-    assert data["error"].startswith("neo4j-kb is not reachable on bolt://127.0.0.1:1")
+    assert data["error"].startswith("kb server 127.0.0.1:1, database kb_mark: connection failed")
 
 
 # --- ranks ------------------------------------------------------------------------------

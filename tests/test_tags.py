@@ -33,9 +33,7 @@ def write_areas(kb_env, text: str) -> Path:
 
 def raw_tags(kb_env, rid: int, value: list[str]) -> None:
     """Tags as the migrations wrote them, outside any vocabulary."""
-    kb_env.driver.execute_query(
-        "MATCH (r:Record {id: $id}) SET r.tags = $tags", id=rid, tags=value, database_="neo4j"
-    )
+    kb_env.sql("UPDATE records SET tags = %(tags)s WHERE id = %(id)s", id=rid, tags=value)
 
 
 # --- add --------------------------------------------------------------------------------

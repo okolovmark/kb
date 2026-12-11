@@ -347,7 +347,7 @@ def test_latest_open_session_in_the_view_is_the_default(kb_env, monkeypatch) -> 
     open_session("old")
     kb(
         "query",
-        "MATCH (s:Session {session_id: 'old'}) SET s.opened_at = s.opened_at - duration('P2D')",
+        "UPDATE records SET opened_at = opened_at - interval '2 days' WHERE session_id = 'old'",
     )
     assert session_of(add("Stale")) is None
     assert kb("session", "current", "--scope", "proj", code=1).output.strip() == (
@@ -444,7 +444,7 @@ def test_today_lists_sessions_without_summary() -> None:
     # older than 7 days: no longer listed; a note written later clears the flag
     kb(
         "query",
-        "MATCH (s:Session {session_id: 'a'}) SET s.closed_at = s.closed_at - duration('P8D')",
+        "UPDATE records SET closed_at = closed_at - interval '8 days' WHERE session_id = 'a'",
     )
     assert "2026-09-14-1" not in kb("today", "--scope", "proj").output
     kb("session", "note", "--id", "c", "did things")

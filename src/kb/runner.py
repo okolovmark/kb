@@ -1,4 +1,4 @@
-"""Subprocess seam: the real runner for systemctl / neo4j-admin and a recording fake."""
+"""Subprocess seam: the real runner for pg_dump / pg_restore and git, and a recording fake."""
 
 import os
 import subprocess

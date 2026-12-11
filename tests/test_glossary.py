@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner, Result
 
+from conftest import present
 from kb import glossary
 from kb.cli import main
 
@@ -74,21 +75,19 @@ def commit(repo: Path, files: dict[str, str | None], message: str) -> None:
 
 
 def terms(kb_env) -> dict[str, dict[str, Any]]:
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (r:Record:Term) OPTIONAL MATCH (e:Event)-[:ON]->(r) WITH r, e ORDER BY e.at, e.seq "
-        "RETURN r, collect(e.kind) AS kinds, collect(e.note) AS notes",
-        database_="neo4j",
+    rows = kb_env.sql(
+        "SELECT r.*, (SELECT array_agg(e.kind ORDER BY e.at, e.id) FROM events e "
+        "WHERE e.record_id = r.id) AS kinds, (SELECT array_agg(e.note ORDER BY e.at, e.id) "
+        "FROM events e WHERE e.record_id = r.id) AS notes FROM records r WHERE r.kind = 'term'"
     )
-    return {
-        r["r"]["title"]: {**dict(r["r"]), "kinds": r["kinds"], "notes": r["notes"]} for r in rows
-    }
+    return {r["title"]: present(r) for r in rows}
 
 
 def links(kb_env) -> set[tuple[str, str, str | None]]:
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (a:Record:Term)-[l:RELATED]->(b:Record) "
-        "RETURN a.title AS a, b.external_id AS b, l.origin AS origin",
-        database_="neo4j",
+    rows = kb_env.sql(
+        "SELECT a.title AS a, b.external_id AS b, l.origin FROM links l "
+        "JOIN records a ON a.id = l.a JOIN records b ON b.id = l.b "
+        "WHERE l.type = 'RELATED' AND a.kind = 'term'"
     )
     return {(r["a"], r["b"], r["origin"]) for r in rows}
 

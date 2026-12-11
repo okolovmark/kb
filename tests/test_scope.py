@@ -117,9 +117,9 @@ def test_add_refuses_reserved_and_bad_names(env: tuple[Path, Path], name: str) -
 def test_add_creates_the_table_when_absent(env: tuple[Path, Path]) -> None:
     home, file = env
     file.parent.mkdir(parents=True)
-    file.write_text("[neo4j]\nbolt_port = 4242")
+    file.write_text("[server]\nport = 4242")
     assert run(home, "scope", "add", "shop", "~/projects/shop").exit_code == 0
-    assert file.read_text() == '[neo4j]\nbolt_port = 4242\n\n[scopes]\nshop = "~/projects/shop"\n'
+    assert file.read_text() == '[server]\nport = 4242\n\n[scopes]\nshop = "~/projects/shop"\n'
 
 
 def test_which_finds_the_longest_match(env: tuple[Path, Path]) -> None:

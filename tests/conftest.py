@@ -1,37 +1,38 @@
-"""One throwaway Neo4j per test run, started from $KB_NEO4J_PACKAGE on ephemeral ports."""
+"""One throwaway PostgreSQL per test run, from $KB_PG_BIN, on a unix socket in a temp dir.
+
+The server is set up as the team server is: kb_team and kb_admin by admin.init_roles, then the
+developer `mark` (the CLI's user) by admin.add_user, as kb admin add-user does. Reader tests add
+`ivan`, who reads mark's database through kb_team.
+"""
 
 import itertools
 import os
 import shutil
-import socket
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+import psycopg
 import pytest
-from neo4j import Driver, GraphDatabase
+from psycopg.rows import dict_row
 
-from kb.config import Config, load
-from kb.db import (
-    COUNTER_NAME,
-    COUNTER_START,
-    bolt_open,
-    bolt_uri,
-    bootstrap_schema,
-    wait_for_database,
-)
-from kb.paths import Paths, neo4j_package
+from kb import admin, db
+from kb.config import Server
 from kb.runner import Call, Completed
-from kb.setup import conf_settings, package_default_conf, render_conf
 
-START_TIMEOUT = 120
+START_TIMEOUT = 60
+PORT = 5432  # names the socket only: the server listens on no TCP port
+SUPERUSER = "postgres"
 # kb add needs an area tag outside the personal scope; tests that are not about tags give an
 # untagged add this built-in area, which every scope accepts
 DEFAULT_AREA = "tooling"
 # the project area the kb_env fixture's .kb/tags.toml defines for scope `proj`
 PROJECT_AREA = "demo"
+OWNER = "mark"
+READER = "ivan"
 
 
 def with_area(args: list[str]) -> list[str]:
@@ -43,79 +44,163 @@ def with_area(args: list[str]) -> list[str]:
     return [*args, "--tag", DEFAULT_AREA]
 
 
-@dataclass(frozen=True)
-class Neo4jServer:
-    bolt_port: int
-    http_port: int
+@dataclass
+class PgServer:
+    """The throwaway server: its socket directory, the developers made so far and their
+    password files."""
+
+    bin: Path
+    data: Path
+    socket_dir: Path
     home: Path
-    config_file: Path
-    cfg: Config
-    paths: Paths
+    admin_password: str
+    passwords: dict[str, Path]
+
+    def superuser(self, dbname: str = "postgres") -> psycopg.Connection[dict[str, Any]]:
+        return psycopg.connect(
+            host=str(self.socket_dir),
+            port=PORT,
+            user=SUPERUSER,
+            dbname=dbname,
+            autocommit=True,
+            row_factory=dict_row,
+        )
+
+    def connect_as(
+        self, user: str, dbname: str, password: str | None
+    ) -> psycopg.Connection[dict[str, Any]]:
+        return psycopg.connect(
+            host=str(self.socket_dir),
+            port=PORT,
+            user=user,
+            dbname=dbname,
+            password=password,
+            autocommit=True,
+            row_factory=dict_row,
+            options="-c TimeZone=UTC",
+        )
+
+    def admin(self) -> psycopg.Connection[dict[str, Any]]:
+        return self.connect_as(db.ADMIN_ROLE, "postgres", self.admin_password)
+
+    def developer(self, handle: str) -> Path:
+        """*handle*'s password file, adding the developer on first use."""
+        if handle not in self.passwords:
+            with self.admin() as conn:
+                made = admin.add_user(conn, handle, connect_as=self.connect_as)
+            path = self.home / f"{handle}-auth"
+            path.write_text(made.password + "\n")
+            path.chmod(0o600)
+            self.passwords[handle] = path
+        return self.passwords[handle]
+
+    def as_developer(self, handle: str, dbname: str | None = None) -> psycopg.Connection[Any]:
+        password = self.developer(handle).read_text().strip()
+        return self.connect_as(db.role_name(handle), dbname or db.database_name(handle), password)
+
+    def server_toml(self, handle: str) -> str:
+        """The ``[server]`` table of a developer's config."""
+        return (
+            f'[server]\nhost = "{self.socket_dir}"\nport = {PORT}\nuser = "{handle}"\n'
+            f'password_file = "{self.developer(handle)}"\n'
+        )
+
+    def server(self, handle: str) -> Server:
+        return Server(
+            host=str(self.socket_dir),
+            port=PORT,
+            user=handle,
+            password_file=self.developer(handle),
+            sslmode="disable",
+            sslrootcert=Path("/nonexistent"),
+            connect_timeout=5,
+        )
 
 
-def free_ports(count: int) -> list[int]:
-    # Racy by nature: the ports are free when closed here and taken by Neo4j a moment
-    # later; another process could grab one in between. Acceptable for a test fixture.
-    sockets = [socket.socket() for _ in range(count)]
-    try:
-        for sock in sockets:
-            sock.bind(("127.0.0.1", 0))
-        return [sock.getsockname()[1] for sock in sockets]
-    finally:
-        for sock in sockets:
-            sock.close()
+def pg_bin() -> Path:
+    value = os.environ.get("KB_PG_BIN")
+    if not value:
+        pytest.exit("KB_PG_BIN is not set: run the tests inside nix develop", returncode=2)
+    return Path(value)
 
 
 @pytest.fixture(scope="session")
-def neo4j_server(tmp_path_factory: pytest.TempPathFactory):
-    pkg = neo4j_package()
-    home = tmp_path_factory.mktemp("home")
-    bolt_port, http_port = free_ports(2)
-    config_file = home / ".config" / "kb" / "config.toml"
-    config_file.parent.mkdir(parents=True)
-    config_file.write_text(
-        f"[neo4j]\nbolt_port = {bolt_port}\nhttp_port = {http_port}\n"
-        'heap_max = "256m"\npagecache = "64m"\n'
+def pg_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[PgServer]:
+    binaries = pg_bin()
+    root = tmp_path_factory.mktemp("pg")
+    data = root / "data"
+    subprocess.run(
+        [
+            str(binaries / "initdb"),
+            "-D",
+            str(data),
+            "-U",
+            SUPERUSER,
+            "--auth=trust",
+            "--encoding=UTF8",
+            "--locale-provider=builtin",
+            "--builtin-locale=C.UTF-8",
+            "--no-sync",
+        ],
+        check=True,
+        capture_output=True,
     )
-    cfg = load(path=config_file, home=home)
-    paths = Paths.from_config(cfg, home)
-    for directory in paths.neo4j_dirs:
-        directory.mkdir(parents=True)
-    settings = conf_settings(cfg, paths, auth_enabled=False)
-    # Neo4j preallocates 256 MiB per transaction log by default: 512 MB per test run
-    settings["db.tx_log.preallocate"] = "false"
-    paths.conf_file.write_text(render_conf(settings, package_default_conf(pkg)))
-
-    log = home / "neo4j-console.log"
+    # the superuser by trust; everyone else by password, as on the team server
+    (data / "pg_hba.conf").write_text(f"local all {SUPERUSER} trust\nlocal all all scram-sha-256\n")
+    log = root / "postgres.log"
     with log.open("wb") as fh:
         proc = subprocess.Popen(
-            [str(pkg / "bin" / "neo4j"), "console"],
-            env={**os.environ, "NEO4J_CONF": str(paths.conf_dir)},
+            [
+                str(binaries / "postgres"),
+                "-D",
+                str(data),
+                "-k",
+                str(root),
+                "-p",
+                str(PORT),
+                "-c",
+                "listen_addresses=",
+                "-c",
+                "fsync=off",
+                "-c",
+                "synchronous_commit=off",
+                "-c",
+                "full_page_writes=off",
+            ],
             stdout=fh,
             stderr=subprocess.STDOUT,
         )
+    server = PgServer(binaries, data, root, root, "admin-secret", {})
     try:
-        _wait_for_start(proc, bolt_port, log)
-        yield Neo4jServer(bolt_port, http_port, home, config_file, cfg, paths)
+        _wait_for_start(proc, server, log)
+        with server.superuser() as conn:
+            admin.init_roles(conn, server.admin_password)
+        with server.superuser("template1") as conn:
+            admin.harden(conn)
+        yield server
     finally:
         proc.terminate()
         try:
-            proc.wait(timeout=60)
+            proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
 
 
-def _wait_for_start(proc: subprocess.Popen[bytes], port: int, log: Path) -> None:
+def _wait_for_start(proc: subprocess.Popen[bytes], server: PgServer, log: Path) -> None:
     deadline = time.monotonic() + START_TIMEOUT
-    while not bolt_open("127.0.0.1", port):
+    while True:
         if proc.poll() is not None:
-            pytest.fail(f"neo4j exited with {proc.returncode}:\n{_tail(log)}")
-        if time.monotonic() > deadline:
-            proc.kill()
-            pytest.fail(f"neo4j did not open bolt within {START_TIMEOUT}s:\n{_tail(log)}")
-        time.sleep(0.5)
+            pytest.fail(f"postgres exited with {proc.returncode}:\n{_tail(log)}")
+        try:
+            with server.superuser():
+                return
+        except psycopg.OperationalError:
+            if time.monotonic() > deadline:
+                proc.kill()
+                pytest.fail(f"postgres did not start within {START_TIMEOUT}s:\n{_tail(log)}")
+            time.sleep(0.1)
 
 
 def _tail(log: Path) -> str:
@@ -123,18 +208,19 @@ def _tail(log: Path) -> str:
 
 
 @pytest.fixture(scope="session")
-def driver(neo4j_server: Neo4jServer) -> Driver:
-    drv = GraphDatabase.driver(bolt_uri(neo4j_server.bolt_port), auth=None)
-    wait_for_database(drv, START_TIMEOUT)
-    yield drv
-    drv.close()
+def owner_conn(pg_server: PgServer) -> Iterator[psycopg.Connection[Any]]:
+    """The CLI user's own connection to their database (autocommit), as the table owner."""
+    with pg_server.as_developer(OWNER) as conn:
+        yield conn
 
 
 @pytest.fixture
-def cli_env(neo4j_server: Neo4jServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Point the CLI at the fixture DB: its config file, and no auth file (auth is off)."""
-    monkeypatch.setenv("KB_CONFIG", str(neo4j_server.config_file))
-    monkeypatch.setenv("KB_NEO4J_AUTH", str(tmp_path / "no-such-auth-file"))
+def cli_env(pg_server: PgServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Point the CLI at the fixture server as `mark`: a config with only the [server] table."""
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(pg_server.server_toml(OWNER))
+    monkeypatch.setenv("KB_CONFIG", str(config_file))
+    return config_file
 
 
 SystemctlFaker = Callable[[str], Callable[[Call], Completed]]
@@ -156,43 +242,60 @@ def fake_systemctl() -> SystemctlFaker:
 
 @dataclass(frozen=True)
 class KbEnv:
-    """A per-test CLI environment: its config file, the project path for scope `proj`, driver."""
+    """A per-test CLI environment: its config file, the project path for scope `proj`, and the
+    owner's connection to the database the CLI writes."""
 
     config_file: Path
     proj: Path
     home: Path
-    driver: Driver
+    conn: psycopg.Connection[Any]
+    server: PgServer
+
+    def sql(self, query: str, **params: Any) -> list[dict[str, Any]]:
+        """Run *query* as the owner; the rows as dicts (none for a statement)."""
+        cur = self.conn.execute(query, params or None)
+        return cur.fetchall() if cur.description else []
+
+    def value(self, query: str, **params: Any) -> Any:
+        rows = self.sql(query, **params)
+        return next(iter(rows[0].values())) if rows else None
+
+
+def present(row: dict[str, Any]) -> dict[str, Any]:
+    """*row* without its NULL columns: a record as the tests read it, a field never written
+    absent rather than None."""
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def reset(conn: psycopg.Connection[Any]) -> None:
+    """Every record, event, link and meta row gone, the counter back at its start."""
+    conn.execute("TRUNCATE records, events, links, postings, field_lengths, meta CASCADE")
+    conn.execute(
+        "UPDATE counters SET value = %(v)s WHERE name = %(n)s",
+        {"v": db.COUNTER_START, "n": db.COUNTER_NAME},
+    )
+    db.bootstrap_schema(conn)
 
 
 @pytest.fixture
 def kb_env(
-    neo4j_server: Neo4jServer, driver: Driver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    pg_server: PgServer,
+    owner_conn: psycopg.Connection[Any],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> KbEnv:
-    """Schema in place, no Record/Event/Meta nodes, Counter at 264, a config with scope `proj`
-    (its .kb/tags.toml defines the area `demo`), today 2026-09-14."""
-    bootstrap_schema(driver)
-    driver.execute_query(
-        "MATCH (n) WHERE n:Record OR n:Event OR n:Meta DETACH DELETE n", database_="neo4j"
-    )
-    driver.execute_query(
-        "MATCH (c:Counter {name: $name}) SET c.value = $start",
-        name=COUNTER_NAME,
-        start=COUNTER_START,
-        database_="neo4j",
-    )
+    """Schema in place, no records, counter at 264, a config with scope `proj` (its
+    .kb/tags.toml defines the area `demo`), today 2026-09-14."""
+    reset(owner_conn)
     proj = tmp_path / "proj"
     (proj / ".kb").mkdir(parents=True)
     (proj / ".kb" / "tags.toml").write_text(f'[areas]\n{PROJECT_AREA} = "the demo module"\n')
     config_file = tmp_path / "config.toml"
-    config_file.write_text(
-        f"[neo4j]\nbolt_port = {neo4j_server.bolt_port}\nhttp_port = {neo4j_server.http_port}\n"
-        f'[scopes]\nproj = "{proj}"\n'
-    )
+    config_file.write_text(pg_server.server_toml(OWNER) + f'[scopes]\nproj = "{proj}"\n')
     monkeypatch.setenv("KB_CONFIG", str(config_file))
-    monkeypatch.setenv("KB_NEO4J_AUTH", str(tmp_path / "no-such-auth-file"))
     monkeypatch.setenv("KB_TODAY", "2026-09-14")  # a plain Monday
     monkeypatch.delenv("KB_SESSION", raising=False)
     # The suite normally runs from an agent's own shell, which carries this one.
     monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
     monkeypatch.chdir(tmp_path)  # outside every scope path
-    return KbEnv(config_file, proj, tmp_path, driver)
+    return KbEnv(config_file, proj, tmp_path, owner_conn, pg_server)
