@@ -61,7 +61,12 @@ schedule flags below, `--source odoo --external-id X`, `--journal-ref R`, `--dis
   record's title ends in `(draft)`). The query is Lucene syntax; one Lucene cannot
   parse (a `/`, an unbalanced quote) is searched again as plain text, with
   `kb search: not valid Lucene syntax, searched as plain text` on stderr (`plain_text: true` under
-  `--json`). Archived records only with `--all`.
+  `--json`). Archived records only with `--all`. Search matches words, so a caller writes the
+  query and 2-3 rephrasings of it into one query (synonyms, the words a title would use, an
+  identifier also as words). On the labelled set of ADR 0006, rephrasings an LLM wrote and
+  joined to the query raised hits in the top 5 from 37 to 43 of 47 real queries and from 9 to 11
+  of 12 paraphrases, with none lost (2026-12-11). The help and the `kb index` header say so;
+  kb calls no model itself, because the caller is one.
 - `kb archive REF --reason T` — hidden from today, next, search and index, found again with
   `--all`. Archiving an archived record prints a message and writes no event.
 - `kb supersede OLD NEW` — `NEW -[SUPERSEDES]-> OLD`, OLD archived, `superseded` events on both.

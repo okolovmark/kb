@@ -1492,7 +1492,9 @@ def event_line(event: records.Event) -> str:
 
 @main.command(
     help="Full-text search over title, summary, body and a synced brief: Lucene syntax, and the "
-    "words as plain text when Lucene cannot parse them."
+    "words as plain text when Lucene cannot parse them. It matches words, not meaning: put the "
+    "query and 2-3 rephrasings of it into one QUERY (synonyms, the words a title would use, an "
+    "identifier also written as words)."
 )
 @click.argument("query_text", metavar="QUERY")
 @click.option("--scope", "scope_flag")
@@ -3023,7 +3025,7 @@ def index(app: App, scope_flag: str | None, budget: int | None, kinds: str) -> N
         return
     header = (
         f"# kb index {today} ({label}) — generated, do not edit; write with kb add/append, "
-        "read with kb show <id|slug>, search with kb search"
+        "read with kb show <id|slug>, search with kb search (the query plus 2-3 rephrasings)"
     )
 
     def work(tx: ManagedTransaction) -> tuple[int, list[records.Record], list[records.Record]]:
