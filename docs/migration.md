@@ -1,115 +1,86 @@
-# Importing a markdown memory
+# Moving from the local Neo4j store
 
-The three one-off imports, what each reads, what it writes and what it reports. Back to the
+Until the move to the team server ([adr/0013](adr/0013-one-postgresql-server-a-database-per-developer.md))
+every developer's kb lived in a Neo4j of their own (`neo4j-kb.service`, a user unit). `kb migrate
+neo4j` copies that store into your database on the server once. Back to the
 [README](../README.md).
 
-Run them in this order — state, then nodes, then journal — because the later ones only link to
-records that already exist. Each takes `--scope S` and a `--dry-run` that writes nothing.
+The imports of a file-based memory (`kb migrate state|nodes|journal`) were one-time steps of the
+first install and are gone; a kb from before 2026-12 still has them.
 
-## state.md to tasks
+## Before
 
-```sh
-kb migrate state FILE --scope my-project [--dry-run] [--counter N]
-```
-
-Sections `## Ship blockers | Blocked | Ready for review | WIP | Open threads` become the tags
-`ship_blocker`, `blocked`, `ready_for_review`, `wip`, `open_thread`. Open lines
-`- [ID] YYYY-MM-DD: TEXT` and closed comments `<!-- [ID] CLOSED YYYY-MM-DD: TEXT -->` (multi-line
-allowed) become age tasks with THAT id, `anchor` = the item date, `days = work`, title = TEXT up to
-the first ` — ` (100 chars, bold markers dropped), body = TEXT, `journal_ref` from `see journal/...`,
-`source = odoo` + `external_id` from a trailing `[odoo:NNN]`, a `created` event at the item date;
-closed items also get `done` and `done_at` at the CLOSED date. Existing ids are skipped and listed.
-
-The Counter is untouched unless an item id is above it, in which case it moves up to that id;
-`--counter N` sets it to N instead. N must not be below the highest item id, the current Counter or
-the highest existing record id (the error names all three): the old `state_counter` may be ahead
-of state.md because ids were also spent on journal and node files, so read it first and pass
-`--counter <state_counter - 1>` on a database where nothing was added yet.
-
-## Memory nodes to records
+1. **Take a Neo4j dump with the old kb**, before the package is upgraded: `kb backup` writes
+   `~/kb-backups/kb-<date>.dump` (it stops the service for the dump and starts it again). Keep it:
+   it is the store as it was, and the old kb can `kb restore` it.
+2. **Get your database on the server.** The admin runs `kb admin add-user <you>` and hands you the
+   password; then upgrade and connect:
 
 ```sh
-kb migrate nodes DIR --scope my-project [--scope-file F] [--dry-run] [--report F]
+nix profile upgrade kb --refresh
+kb-setup --host <server> --user <you> --sslrootcert ca.crt
 ```
 
-Every `*.md` with a `---` frontmatter block becomes a record (a file without one is skipped and
-listed): slug = frontmatter `name` (else the file stem; an existing record with that slug is
-skipped and listed), kind from `metadata.type` (`feedback` -> Feedback, pinned; `user` -> Note,
-pinned, tag `user`; `project` -> Note, tag `project`; `reference` -> Reference; missing -> Note;
-a slug starting with `conventions_` -> Howto whatever the type), title = the leading `# ` heading
-(the heading line and any leading blank lines leave the body, everything else stays verbatim;
-without a heading the slug minus its type prefix, `_` -> space, first letter capitalised:
-`feedback_attach_prod_scripts` -> `Attach prod scripts`), summary = `description`, tags = the type
-plus `migrated`.
+The old `neo4j-kb.service` keeps running: the new kb neither stops nor removes it, and `kb-setup`
+says it is still there. Run the copy right after `kb-setup`, before a Claude Code session opens.
 
-Dates are midnight in the kb timezone: `created_at` = `metadata.created`, else `modified`, else
-now; `updated_at` = `metadata.updated`, else `modified`, else `created_at`. A file with none of the
-three is listed in the report under "Dated now". Events: `created` at `created_at` with the note
-`migrated from nodes/<file>`, and `edited` at `updated_at` (`last markdown update`) when the two
-differ. A slug must already be in slug form (`slugify(slug) == slug`, so `reference_KIO-1` is
-refused before anything is written: the store would slugify it and a re-run could not find it).
-
-Then, once every record exists, each `[[slug]]` and `](nodes/slug.md)` in a body, outside fenced
-blocks and inline code spans, becomes one `RELATED` edge to the record with that slug (migrated now
-or already there; one edge per pair, no self-links, a `linked` event on the source); a target with
-no record stays text and lands in the report as `slug ← n files`. The link pass also covers skipped
-records, so a re-run after a missing target appeared adds the edge.
-
-The scope file is optional: `slug<whitespace>scope` per line, `#` comments, blank lines allowed, a
-slug listed twice is an error; every scope (the default too) must be `global`, `personal` or a
-`[scopes]` name, checked before anything is written; slugs not in DIR are reported on stderr and
-ignored. `--report FILE` needs an existing directory, checked before the run. `--dry-run` prints one
-line per file (slug, kind, scope, pinned, links, title) plus the report and writes nothing; the
-report (created / skipped / no frontmatter / dated now / unresolved targets) goes to
-`--report FILE` as markdown or to stdout after the run, followed by `created N records (F feedback,
-U user notes, P project notes, R references, H howtos), skipped S existing, linked L edges,
-U unresolved link targets`.
-
-## Journal days to sessions
+## The copy
 
 ```sh
-kb migrate journal DIR --scope my-project [--dry-run] [--report F]
+kb migrate neo4j --dry-run      # read, copy and check, then roll back
+kb migrate neo4j
 ```
 
-Run it last: the edges only land on records that already exist, so migrate state and nodes first.
-Files named `YYYY-MM-DD.md` are read, every other `*.md` (the directory's `README.md`) is listed and
-skipped. Inside a file a block starts at a `## Session` heading at column 0 outside a code fence
-(`## Session 2 — 14:06`, an em dash or a hyphen, the time optional) and ends at the next `## `
-heading at column 0, at a `---` line followed by a blank line or EOF, or at EOF. Everything outside
-a block — the `# YYYY-MM-DD` header, `## Daily standup` sections, stray headings — is dropped, so
-an `[ID]` mentioned in a standup does not link. The block number is the first integer of the
-heading, unless that integer is an hour (`## Session 11:45`); a repeated or missing number becomes
-the next integer above every number the file uses and is reported under "Numbered by position".
+```text
+records:  2258 in Neo4j (adr 127, decision 44, feedback 57, howto 32, note 73, reference 141, session 634, task 999, term 151); 2258 copied, 0 already here
+links:    5392 (BLOCKS 14, OPENED_IN 1040, PART_OF 83, RELATED 1229, SUPERSEDES 5, TOUCHED 3021); 5392 copied
+events:   20121; 20121 copied with their records
+meta:     8; 8 copied
+counter:  2498
+check:    every record under its id, kind and time; the links and events of the records copied now: ok
+export:   /home/you/kb-backups/neo4j-export-2026-12-11.json
+```
 
-Each block becomes a Session: slug `<date>-<N>` (the next free number of that date when a live
-session already holds it, reported under `## Renumbered`), `session_id` `journal:<date>-<N>`,
-`source = migrated`, title = the `**Intent:**` value (its wrapped continuation lines joined, cut to
-120 characters with `…`; `session <date> <N>` without one), body = the block verbatim minus its
-heading line, tags = the `**Tags:**` hashtags without `#` plus `migrated`, `no_summary = false`.
-Events: `created` with the note `migrated from journal/<file>`, `opened` and `closed`, all three at
-the block's timestamp.
+- **What it reads.** The Neo4j on `127.0.0.1` at the old config's `[neo4j] bolt_port` (`--bolt-port`
+  overrides it), with the password in `~/.config/kb/neo4j-auth` (`--auth-file`; absent: no auth).
+  Read only: the service keeps running and its data is not touched.
+- **The export.** Everything read goes first to `[backup] dir/neo4j-export-<date>.json` (0600:
+  personal records are in it). `kb migrate neo4j --from-export FILE` reads that file instead of
+  Neo4j, for a second run once the service is gone.
+- **What it writes.** Every record under its own id, slug and key, with its events in their order,
+  every link of kb's vocabulary, the meta rows (the syncs' state, the decision record numbers) and
+  the id counter, raised to the store's. Personal records too: on the server only you see them.
+  A relationship outside the vocabulary and a record property this kb does not know are named in
+  the report (`skipped:`, `dropped:`), not copied silently.
+- **The check.** Before the commit the database must hold every record of the store under its id,
+  with its kind and creation time, and the links and events of the records copied now; a
+  difference rolls the whole copy back and names it.
+- **Run it before anything else writes.** The new database numbers its records from 265, like the
+  store did: a session the plugin opened before the copy takes an id the store uses. The copy then
+  stops, names those records and writes nothing; delete them (`kb query "DELETE FROM records WHERE
+  id IN (...)"`) and run it again. A slug or a session id another record already has stops it the
+  same way.
+- **Running it again is safe.** A record of the store already in the database is left alone with
+  its events and links, and so is a meta row: a second run copies nothing, a link removed since
+  stays removed, and records you wrote since are kept. Search works at once: the database indexes
+  every record as it is written.
 
-`opened_at` = `closed_at` = `created_at` is the heading's clock time in the kb timezone, read in
-three steps: a time inside parentheses is an aside about another day and is ignored, a remaining
-range `HH:MM-HH:MM` gives its first time, anything else gives its last. Midnight when the heading
-names no time. The rule keeps blocks in file order inside their day.
+## After
 
-Then, per block and outside fenced blocks and inline code spans, every `[NNN]` becomes
-`(session)-[:TOUCHED]->(record NNN)`, and an id introduced by `added [`, `filed [` or `opened [`
-(the whole chain: `added [48] [49] [50]`, `added [20] (first), [21]`) also gets
-`(record)-[:OPENED_IN]->(session)`. An id binds only to a **task** created no more than a day after
-the block: `[NNN]` was a state-item number, and the numbers above the last one state.md used went
-to nodes and sessions later, so binding by id alone makes a 2026-09 block look like the author of a
-howto. Every `[[slug]]` that resolves becomes one more `TOUCHED`, and the slugs a
-`**Nodes created:**` line names before its first `;` also get `OPENED_IN`.
+When `kb today`, `kb search` and `kb show` answer as before, retire the old store:
 
-Edges are MERGEd, so a re-run adds nothing twice, and the link pass covers blocks whose session
-already existed: run it again once the missing targets are in. Ids and slugs that resolve to nothing
-stay text and land in the report with the sessions that mention them and the reason. The migration
-is idempotent by `session_id`, not by slug, so a live session holding a block's slug renumbers the
-block instead of swallowing it. `--dry-run` prints one line per block (slug, time, edges,
-unresolved, title) plus the report on stdout (`--report FILE` is for real runs) and writes nothing
-at all. The report (created / skipped / numbered by position / renumbered / skipped files /
-unresolved targets) goes to `--report FILE` as markdown or to stdout, followed by `created N
-sessions across D days, linked T touched / O opened_in edges, U unresolved targets, skipped S
-existing`.
+```sh
+systemctl --user disable --now neo4j-kb.service
+rm ~/.config/systemd/user/neo4j-kb.service && systemctl --user daemon-reload
+```
+
+Keep the Neo4j dump of step 1 and the JSON export as long as you like; the data directory
+(`~/.local/share/kb/neo4j`, the `[neo4j] data_dir` of the old config) and `~/.config/kb/neo4j-auth`
+can go once you are sure, and so can the `[neo4j]` table of the config.
+
+## What changed for an agent
+
+- `kb query` takes SQL. A Cypher statement is refused with the replacement; for one field of one
+  record, `kb show REF --field F --json` (REF an id, a slug or a key).
+- `kb search` takes words, BM25-ranked: no Lucene syntax (quotes, `field:`, `AND`/`OR`, `*`).
+- `[369]` is a record of your kb; `[ivan:369]` one of ivan's, read with `kb show ivan:369`.

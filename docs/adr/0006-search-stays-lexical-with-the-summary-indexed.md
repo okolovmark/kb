@@ -8,7 +8,9 @@ areas: [kb]
 Date: 2026-10-22
 Status: accepted; amended by [0009](0009-the-odoo-sync-brings-the-task-agent-layer.md)
 (`record_text` also indexes a task's brief, and the duplicate check's candidate query names title,
-summary and body)
+summary and body) and [0013](0013-one-postgresql-server-a-database-per-developer.md) (the same four fields, ranked by kb's own BM25 per
+field over a Lucene-like tokenizer, measured equal to Lucene; the duplicate check's candidates come
+from it)
 
 ## Context
 

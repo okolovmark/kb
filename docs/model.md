@@ -1,20 +1,21 @@
 # The model
 
 Records and their properties, the five kinds of schedule and the urgency each produces, events,
-relationships, decision records, glossary terms, sessions, and the commands that work on them.
-Back to the [README](../README.md).
+relationships, decision records, glossary terms, sessions, the team's kbs, the tables, and the
+commands that work on them. Back to the [README](../README.md).
 
 Records are addressed by id, slug or key (`external_id`: a ticket's `SHOP-1204`, a decision
 record's `SHOP-ADR-42`, a glossary term's `shop:term:Quotation`); a key several records in the
-view carry is refused, naming them.
+view carry is refused, naming them. Ids and slugs are your kb's own: `[369]` is a record of yours,
+`[ivan:369]` one of ivan's ([The team's kbs](#the-teams-kbs)).
 Mutating commands print `[id] title (slug)`; `--json` (before or after the command name) prints
 the record instead. Errors are one line, exit 1 (usage errors 2; 4 when a tag is refused, 5 when
 `add` finds a duplicate). Every command takes `--help`.
 
 ## Records
 
-Every record is `(:Record)` plus one kind label: `Task`, `Note`, `Howto`, `Feedback`, `Reference`,
-`Decision`, `Adr`, `Term`, `Session`. Properties: `id` (from the Counter), `slug` (unique; derived from the
+Every record is a row of `records` whose `kind` is one of `task`, `note`, `howto`, `feedback`,
+`reference`, `decision`, `adr`, `term`, `session`. Its columns: `id` (from the counter), `slug` (unique; derived from the
 title for every kind but Task), `kind`, `scope` (`global`, `personal` or a `[scopes]` name), `title`
 (120 chars), `summary` (optional one line; `index` prints it in place of the title, `show` under
 it), `body` (markdown), `created_at`, `updated_at`, `pinned` (default true for Feedback),
@@ -56,12 +57,21 @@ schedule flags below, `--source odoo --external-id X`, `--journal-ref R`, `--dis
   brief under `brief:`, links, last 10 events. On a session it adds the state line (`session: <id>  opened: …
   open|closed: …`) and groups its `OPENED_IN` / `TOUCHED` neighbours as `created here:` /
   `touched here:`.
-- `kb search QUERY [--scope S] [--kind K] [--all] [--limit N]` — full-text over title, summary,
-  body and a synced task's brief, printing `[id] kind slug title  score` (a draft decision
-  record's title ends in `(draft)`). The query is Lucene syntax; one Lucene cannot
-  parse (a `/`, an unbalanced quote) is searched again as plain text, with
-  `kb search: not valid Lucene syntax, searched as plain text` on stderr (`plain_text: true` under
-  `--json`). Archived records only with `--all`. Search matches words, so a caller writes the
+- `kb show REF --field F [--field G ...] [--json]` — only those fields of the record, whole: one
+  alone as it is (a body at full length, a list one item a line), several as `F: value` lines,
+  `{"F": ..., "G": ...}` under `--json`; any column of `records` (`id`, `title`, `body`, `brief`,
+  `tags`, `external_id`, …). A plain read: no window bookkeeping, nothing written. A ticket's
+  record by its key: `kb show SHOP-1204 --field id --json`.
+- `kb search QUERY [--scope S] [--kind K] [--all] [--limit N] [--user H | --team]` — the words of
+  QUERY over title, summary, body and a synced task's brief, printing `[id] kind slug title  score`
+  (a draft decision record's title ends in `(draft)`). A word is a run of letters, digits and `_`,
+  joined by a single `.`, `'`, `’` or `:` between two of them (`stock.picking`, `can't`), lowered;
+  a hyphen, a slash or a `+` splits. The ranking is BM25 (k1 1.2, b 0.75) per field, the four
+  fields' scores summed, which is Lucene's: on the labelled set of ADR 0006 it finds what the
+  Neo4j full-text index found, 37 of 47 real queries and 9 of 12 paraphrases with a hit in the
+  top 5 ([adr/0013](adr/0013-one-postgresql-server-a-database-per-developer.md)). There is no
+  query syntax: quotes, `field:`, `AND`, `OR` and `*` are words or nothing. Archived records only
+  with `--all`. Search matches words, so a caller writes the
   query and 2-3 rephrasings of it into one query (synonyms, the words a title would use, an
   identifier also as words). On the labelled set of ADR 0006, rephrasings an LLM wrote and
   joined to the query raised hits in the top 5 from 37 to 43 of 47 real queries and from 9 to 11
@@ -128,7 +138,8 @@ records of that type from any area, so a rule about migrations reaches every tas
 Before `kb add` creates a record it searches the view for open records of the same family (a
 task against tasks; a decision record against decision records; other knowledge against notes,
 howtos, feedback, references and decisions): the
-title and summary, escaped, against the full-text index, the top 20, then a cosine of the two
+words of the title and summary, BM25-ranked over the title, summary and body of the records, the
+top 20, then a cosine of the two
 records' title and summary words, each word weighted by its rarity among all records. At 0.40 or
 more the add is refused with exit 5:
 
@@ -229,7 +240,8 @@ windows it was blocked through as skipped, so it may come back in the backlog. R
 
 ## Events and relationships
 
-Events are nodes `(:Event {kind, at, seq, note, payload, session})-[:ON]->(:Record)`; kinds:
+Events are rows of `events` (`record_id`, `kind`, `at`, `note`, `payload`, `session`), newest
+first by `at` and then by the order they were written; kinds:
 `created`, `edited` (payload: the changed fields and their `before` values; `pin` and `unpin` add
 their `after` values), `done`, `skip` (one
 per record and window, keyed on the window's last day), `snooze`, `shown`, `synced`, `promoted`,
@@ -241,13 +253,15 @@ Relationships between records are a closed vocabulary: `RELATED`, `SUPERSEDES`, 
 draws `PART_OF` (child to parent) and `BLOCKS` (blocker to blocked) between synced tasks, marked
 `origin: odoo-sync`, and removes only edges it marked; it and `kb sync git` (`origin: git-sync`)
 draw `SUPERSEDES` and `RELATED` between decision records the same way, and `kb sync git` draws
-`RELATED` from a glossary term to the records whose keys it names (`origin: glossary-sync`). The
-reasoning
-is in [adr/0005-records-events-and-links-in-the-graph.md](adr/0005-records-events-and-links-in-the-graph.md).
+`RELATED` from a glossary term to the records whose keys it names (`origin: glossary-sync`).
+`kb graph REF --depth N` walks them (a recursive query over `links`): every record within N hops,
+once, at its shortest hop. The reasoning is in
+[adr/0005-records-events-and-links-in-the-graph.md](adr/0005-records-events-and-links-in-the-graph.md)
+and [adr/0013](adr/0013-one-postgresql-server-a-database-per-developer.md).
 
 ## Decision records
 
-A decision record is a record of kind `adr` (label `Adr`), beside `decision`, which holds the
+A decision record is a record of kind `adr`, beside `decision`, which holds the
 decisions below the bar of a record. A project keeps its decision records in one of three
 places, and kb holds a copy of every one, so they are read the same way: `kb search --kind adr`,
 `kb context`, `kb show <key>`. Reasoning: [adr/0011](adr/0011-kb-holds-every-decision-record.md).
@@ -301,7 +315,7 @@ In kb mode kb issues the key, from the scope's prefix in `[adr.prefixes]`
 
 ## Glossary terms
 
-A glossary term is a record of kind `term` (label `Term`): one term of a project's domain
+A glossary term is a record of kind `term`: one term of a project's domain
 glossary, the Markdown file its repository keeps (`CONTEXT.md` at the root by default), read by
 `kb sync git` from the default branch. The file is the truth and changes with the code; kb holds
 a copy per term so `kb context` hands an agent the terms of a task's areas and
@@ -342,6 +356,48 @@ the view is refused with `not visible in this scope: [id] is in scope <s>; rerun
 (exit 1, no title printed), reads and writes alike. `links`, `graph` and the link section of `show`
 hide neighbours outside the view and end with `n linked records in other scopes (hidden)`
 (`hidden_links` under `--json`).
+
+## The team's kbs
+
+Every developer has a database of their own on the team server, `kb_<handle>`, and writes only
+that one. Every other one they read: `--user HANDLE` on `show`, `search`, `links`, `graph`, `log`,
+`context` and `query`, or `HANDLE:REF` for the record (`kb show ivan:369`, `kb links ivan:369`),
+which prints the other kb's ids the same way (`[ivan:412]`). A write never reaches another kb:
+`kb append ivan:369 …` is refused (`no record ivan:369 in your kb: …`), and so is `kb link` to one;
+the database refuses raw SQL the same way. In your own kb, `kb merge` keeps personal and shared
+apart: a personal record merges into a personal one only, or its history would reach the team. A glossary key starts with a scope, never a handle
+(`proj:term:Quotation` is yours).
+
+In another developer's kb you see their project and global records, every scope of them unless
+`--scope` says; their personal records are not there for you at all: not the records, not their
+events, not a link to or from one, not a word of them in the search, whose statistics are counted
+without them. A link from one of their records to a personal one is no link to you (no `hidden`
+line). The rule is the database's, row-level security, not kb's:
+[adr/0013](adr/0013-one-postgresql-server-a-database-per-developer.md).
+
+`kb search --team QUERY` asks your kb and every other one you may read and merges them by
+reciprocal rank: every kb's first hit, then every kb's second, yours first among equals. A line is
+`[ivan:369] kind slug title  rrf`; `--json` adds `user`, `ref` and `rrf` to each hit. A kb that does
+not answer is named on stderr and left out.
+
+## The tables
+
+What `kb query` reads and writes ([configuration.md](configuration.md#raw-sql)); dates are
+`timestamptz` in UTC, days are `date`.
+
+| Table | Rows |
+| --- | --- |
+| `records` | one per record: the columns of [Records](#records) and of each kind (`sched`, `due`, `window_rrule`, `anchor`, `days`, `repeat`, `snoozed_until`, `skips`, `backlog`, `escalation`; `state`, `accepted_on`, `task_keys`, `synced_tags`; `session_id`, `opened_at`, `closed_at`, `reason`, `no_summary`, `title_hint`; …), `tags` a `text[]` |
+| `events` | one per event: `record_id`, `kind`, `at`, `note`, `payload` (JSON text: `payload::jsonb`), `session`, `skip_window` (a skip's window, one skip per window) |
+| `links` | one per relationship: `a`, `type`, `b` (`kb link A TYPE B`), `created_at`, `origin` |
+| `postings`, `field_lengths` | the search index: a term's count per record and field, each field's length; written by a trigger from the record's text, so a raw `UPDATE` is indexed as it commits |
+| `meta`, `counters` | the syncs' state and the id counter; not the team's to read |
+
+```sql
+SELECT r.id, r.title FROM links l JOIN records r ON r.id = l.b
+WHERE l.a = 412 AND l.type = 'RELATED';                    -- what 412 relates to
+SELECT kind, at, payload::jsonb FROM events WHERE record_id = 412 ORDER BY at DESC, id DESC;
+```
 
 ## Sessions
 
