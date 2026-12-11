@@ -6,7 +6,9 @@ areas: [kb]
 # 0003 One database with scopes
 
 Date: 2026-09-11
-Status: accepted
+Status: accepted; amended by [0013](0013-one-postgresql-server-a-database-per-developer.md) (one database per developer on the team's
+server, the scopes inside it; the personal scope is hidden from the other developers by the
+database, not only by the view)
 
 ## Context
 

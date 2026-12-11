@@ -12,14 +12,14 @@ one:
 [general]
 timezone = "Asia/Manila"
 
-[neo4j]
-bolt_port = 7687
-http_port = 7474
-data_dir = "~/.local/share/kb"          # neo4j/{data,logs,run,import,plugins,conf} under it
-start_timeout = 30                       # seconds the hook / kb-setup waits for bolt
-heap_max = "512m"
-pagecache = "128m"
-tx_log_preallocate = false               # true: Neo4j's 256 MiB empty log per database
+[server]                                 # the team's PostgreSQL; kb-setup fills it in
+host = ""                                # its name or address; a directory is a unix socket
+port = 5432
+user = ""                                # your handle: you are role kb_<user> in database kb_<user>
+password_file = "~/.config/kb/pg-auth"   # one line, 0600; kb-setup writes it
+sslmode = "verify-full"                  # TLS, the server's name checked against its certificate
+sslrootcert = "~/.config/kb/server.crt"  # a copy of the server's certificate, from the admin
+connect_timeout = 5                      # seconds; past them the session goes without memory
 
 [scopes]                                 # name = absolute path; cwd inside -> that scope
 # my-project = "~/projects/my-project"
@@ -69,6 +69,22 @@ budget_lines = 200                       # kb index prints at most this many lin
 [backup]
 dir = "~/kb-backups"
 ```
+
+`[server]` is where your kb lives: the team's PostgreSQL, one database per developer
+([install.md](install.md), [server.md](server.md)). `kb-setup --host HOST --user HANDLE` fills in
+`host` and `user` and leaves every other line of the file as it was; `user` is your handle, lower
+case letters, digits and `_`, a letter first, and you are the role `kb_<user>` in the database
+`kb_<user>`. A `host` that is a directory is a unix socket (no TLS); over the network
+`sslmode = "verify-full"` checks the server against `sslrootcert`, a copy of the server's own
+self-signed certificate the admin hands over with the password, and the name you connect by (the
+server's name or its address) against the names in it. The password the admin handed over is in `password_file`, one line, 0600. When the
+server cannot be reached in `connect_timeout` seconds, every command fails with one line naming the
+server and the reason, and `today`, `next`, `index` and `sync odoo` print it on stderr and exit 0:
+the session goes without memory until the network is back.
+
+A config from before the move to PostgreSQL still has a `[neo4j]` table. It loads: `kb migrate
+neo4j` reads its `bolt_port` to find the old store ([migration.md](migration.md)), `kb config show`
+leaves it out, and nothing else reads it. Delete it once the move is done.
 
 The scope of every enabled Odoo source must be `global` or a `[scopes]` name, and no two enabled
 sources may share one; both are checked when the config loads. A disabled source is not checked.
@@ -126,7 +142,8 @@ or Odoo mode gets a source that reads the glossary alone.
 ## Environment
 
 - `KB_CONFIG` — the config file to read instead of `~/.config/kb/config.toml`.
-- `KB_NEO4J_AUTH` — the auth file path; an absent auth file means connect without auth.
+- `KB_PG_BIN` — the directory `pg_dump` and `pg_restore` are taken from (`kb backup`,
+  `kb restore`); the package's wrapper sets it.
 - `KB_TODAY=YYYY-MM-DD` — overrides today's date (what would the standup say on Monday?). Events
   written under it carry that date too, at the real time of day.
 - `KB_SESSION=<id>` — tags every event the process writes with that session id, and decides which
@@ -135,9 +152,9 @@ or Odoo mode gets a source that reads the glossary alone.
   it runs, and a write with no `KB_SESSION` belongs to the session carrying it (see
   [model.md](model.md)).
 
-When nothing listens on the bolt port every command fails in under a second with `neo4j-kb is not
-reachable on bolt://127.0.0.1:<port>: kb status / kb service start`; `today`, `next`, `index` and
-`sync odoo` print that line on stderr and exit 0.
+When the server cannot be reached every command fails with one line, `kb server <host>:<port>,
+database kb_<you>: <reason>`, within `[server] connect_timeout`; `today`, `next`, `index` and
+`sync odoo` print it on stderr and exit 0.
 
 ## .kb/tags.toml
 
@@ -160,11 +177,20 @@ export = "the nightly export and its cron"
 
 What the tags mean and which commands check them: [model.md](model.md#tags).
 
-## Raw Cypher
+## Raw SQL
 
-`kb query "<cypher>" [-p K=V ...]` runs raw Cypher, read or write: one JSON object per record on
-stdout, update counters on stderr. A `V` that parses as JSON is passed as JSON, otherwise as a
-string.
+`kb query "<sql>" [-p K=V ...] [--user HANDLE]` runs SQL on your database, read or write: one
+JSON object per row on stdout, `rows: N` on stderr for a write. A parameter is `%(K)s` in the
+statement; a `V` that parses as JSON is passed as JSON, otherwise as a string. With `--user` it
+reads another developer's database in a read-only transaction, where their personal records are
+not there at all. The tables are in [model.md](model.md#the-tables). A Cypher statement is
+answered with the replacement: for one field of one record, `kb show REF --field F --json`.
+
+```sh
+kb query "SELECT id, title FROM records WHERE external_id = %(k)s" -p k=SHOP-1700
+kb query "SELECT kind, count(*) FROM records WHERE archived_at IS NULL GROUP BY kind"
+kb query "UPDATE records SET summary = 'one line' WHERE id = 412"   # rows: 1 on stderr
+```
 
 ## Odoo sources
 

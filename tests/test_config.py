@@ -12,11 +12,14 @@ def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
     cfg = load(path=tmp_path / "missing.toml", home=tmp_path)
     assert cfg.general.timezone == "Asia/Manila"
     assert not hasattr(cfg.general, "language")
-    assert cfg.neo4j.bolt_port == 7687
-    assert cfg.neo4j.http_port == 7474
-    assert cfg.neo4j.data_dir == tmp_path / ".local" / "share" / "kb"
-    assert cfg.neo4j.start_timeout == 30
-    assert cfg.neo4j.heap_max == "512m"
+    assert cfg.server.host == ""
+    assert cfg.server.port == 5432
+    assert cfg.server.user == ""
+    assert cfg.server.password_file == tmp_path / ".config" / "kb" / "pg-auth"
+    assert cfg.server.sslmode == "verify-full"
+    assert cfg.server.sslrootcert == tmp_path / ".config" / "kb" / "server.crt"
+    assert cfg.server.connect_timeout == 5
+    assert cfg.legacy_neo4j == {}
     assert cfg.scopes == {}
     assert list(cfg.sources.odoo) == ["default"]
     odoo = cfg.sources.odoo["default"]
@@ -53,7 +56,8 @@ def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
 
 def test_render_default_parses_and_equals_defaults(tmp_path: Path) -> None:
     data = tomllib.loads(render_default())
-    assert data["neo4j"]["bolt_port"] == 7687
+    assert data["server"]["port"] == 5432
+    assert "neo4j" not in data
     assert data["scopes"] == {}
     file = tmp_path / "config.toml"
     file.write_text(render_default())
@@ -69,7 +73,7 @@ def test_the_docs_carry_the_default_config_verbatim() -> None:
 def test_override_file_and_tilde_expansion(tmp_path: Path) -> None:
     file = tmp_path / "config.toml"
     file.write_text(
-        '[neo4j]\nbolt_port = 17687\ndata_dir = "~/kbdata"\n'
+        '[server]\nhost = "kb.example.invalid"\nuser = "mark"\npassword_file = "~/kb-auth"\n'
         '[scopes]\nproject-16 = "~/projects/project-16"\nabs = "/srv/x"\n'
         '[calendar]\nextra_days_off = ["2026-12-24"]\n'
         '[sources.odoo.work]\nenabled = true\nscope = "project-16"\n'
@@ -77,9 +81,12 @@ def test_override_file_and_tilde_expansion(tmp_path: Path) -> None:
         'password_file = "~/.config/kb/odoo-auth-side"\n'
     )
     cfg = load(path=file, home=tmp_path)
-    assert cfg.neo4j.bolt_port == 17687
-    assert cfg.neo4j.http_port == 7474
-    assert cfg.neo4j.data_dir == tmp_path / "kbdata"
+    assert (cfg.server.host, cfg.server.user, cfg.server.port) == (
+        "kb.example.invalid",
+        "mark",
+        5432,
+    )
+    assert cfg.server.password_file == tmp_path / "kb-auth"
     assert cfg.scopes == {
         "project-16": tmp_path / "projects" / "project-16",
         "abs": Path("/srv/x"),
@@ -277,15 +284,28 @@ def test_kb_mode_prefixes_name_scopes(tmp_path: Path) -> None:
 
 def test_kb_config_env_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     file = tmp_path / "elsewhere.toml"
-    file.write_text("[neo4j]\nbolt_port = 1\n")
+    file.write_text("[server]\nport = 1\n")
     monkeypatch.setenv("KB_CONFIG", str(file))
-    assert load(home=tmp_path).neo4j.bolt_port == 1
+    assert load(home=tmp_path).server.port == 1
+
+
+def test_an_old_neo4j_table_is_kept_aside_for_the_migration(tmp_path: Path) -> None:
+    """A config from before the move still loads: its [neo4j] table is what kb migrate neo4j
+    reads the bolt port from, and kb config show leaves it out."""
+    file = tmp_path / "config.toml"
+    file.write_text('[neo4j]\nbolt_port = 17687\nheap_max = "512m"\n')
+    cfg = load(path=file, home=tmp_path)
+    assert cfg.legacy_neo4j == {"bolt_port": 17687, "heap_max": "512m"}
+    assert "neo4j" not in tomllib.loads(dump_toml(cfg))
+    file.write_text("neo4j = 3\n")
+    with pytest.raises(ConfigError, match="neo4j: expected table, got int"):
+        load(path=file, home=tmp_path)
 
 
 @pytest.mark.parametrize(
     ("content", "message"),
     [
-        ("[neo4j]\nbolt = 1\n", "unknown key: neo4j.bolt"),
+        ("[server]\nbolt = 1\n", "unknown key: server.bolt"),
         ("[nowhere]\nx = 1\n", "unknown key: nowhere"),
         ("[escalation.hardd]\nwhisper = 1\n", "unknown key: escalation.hardd"),
         ('[sources.odoo]\npassword = "x"\n', "unknown key: sources.odoo.password"),
@@ -298,8 +318,11 @@ def test_kb_config_env_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             "sources.odoo: the key 'enabled' sits beside the named source 'work'",
         ),
         ('[index]\nbudget_lines = "200"\n', "index.budget_lines: expected int, got str"),
-        ('[neo4j]\nbolt_port = "7687"\n', "neo4j.bolt_port: expected int, got str"),
-        ("[neo4j]\nbolt_port = true\n", "neo4j.bolt_port: expected int, got bool"),
+        ('[server]\nport = "5432"\n', "server.port: expected int, got str"),
+        ("[server]\nport = true\n", "server.port: expected int, got bool"),
+        ("[server]\nport = 0\n", "server.port: 0 is not a port"),
+        ('[server]\nuser = "Mark"\n', "server.user: 'Mark' is not a handle"),
+        ('[server]\nsslmode = "on"\n', "server.sslmode: 'on' is not one of"),
         ('[calendar]\nextra_days_off = "2026-01-01"\n', "calendar.extra_days_off: expected array"),
         ("[scopes]\nfoo = 3\n", "scopes.foo: expected path string, got int"),
     ],
@@ -320,7 +343,7 @@ def test_dump_toml_round_trips(tmp_path: Path) -> None:
     assert data["scopes"]["kb"] == str(tmp_path / "projects" / "kb")
     assert data["scopes"]["odoo.16"] == "/srv/odoo-16"
     assert '"odoo.16" = ' in text
-    assert data["neo4j"]["data_dir"] == str(tmp_path / ".local" / "share" / "kb")
+    assert data["server"]["password_file"] == str(tmp_path / ".config" / "kb" / "pg-auth")
     assert data["escalation"]["window"]["skips_to_backlog"] == 2
     assert "[scopes]" in text
     assert "[sources.odoo.default]" in text
@@ -353,16 +376,16 @@ def test_config_init_and_show(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert first.output.strip() == f"wrote {file}"
     assert file.read_text() == render_default()
 
-    file.write_text("[neo4j]\nbolt_port = 4242\n")
+    file.write_text("[server]\nport = 4242\n")
     second = runner.invoke(main, ["config", "init"])
     assert second.exit_code == 0, second.output
     assert "not overwritten" in second.output
-    assert file.read_text() == "[neo4j]\nbolt_port = 4242\n"
+    assert file.read_text() == "[server]\nport = 4242\n"
 
     shown = runner.invoke(main, ["config", "show"])
     assert shown.exit_code == 0, shown.output
-    assert tomllib.loads(shown.output)["neo4j"]["bolt_port"] == 4242
+    assert tomllib.loads(shown.output)["server"]["port"] == 4242
 
     as_json = runner.invoke(main, ["--json", "config", "show"])
     assert as_json.exit_code == 0, as_json.output
-    assert '"bolt_port": 4242' in as_json.output
+    assert '"port": 4242' in as_json.output

@@ -14,14 +14,14 @@ DEFAULT_TOML = """\
 [general]
 timezone = "Asia/Manila"
 
-[neo4j]
-bolt_port = 7687
-http_port = 7474
-data_dir = "~/.local/share/kb"          # neo4j/{data,logs,run,import,plugins,conf} under it
-start_timeout = 30                       # seconds the hook / kb-setup waits for bolt
-heap_max = "512m"
-pagecache = "128m"
-tx_log_preallocate = false               # true: Neo4j's 256 MiB empty log per database
+[server]                                 # the team's PostgreSQL; kb-setup fills it in
+host = ""                                # its name or address; a directory is a unix socket
+port = 5432
+user = ""                                # your handle: you are role kb_<user> in database kb_<user>
+password_file = "~/.config/kb/pg-auth"   # one line, 0600; kb-setup writes it
+sslmode = "verify-full"                  # TLS, the server's name checked against its certificate
+sslrootcert = "~/.config/kb/server.crt"  # a copy of the server's certificate, from the admin
+connect_timeout = 5                      # seconds; past them the session goes without memory
 
 [scopes]                                 # name = absolute path; cwd inside -> that scope
 # my-project = "~/projects/my-project"
@@ -91,16 +91,16 @@ class General:
 
 
 @dataclass(frozen=True)
-class Neo4j:
-    """``[neo4j]``: ports, data dir, start timeout, JVM memory, transaction log preallocation."""
+class Server:
+    """``[server]``: where the team's PostgreSQL is, who you are on it, and how TLS is checked."""
 
-    bolt_port: int
-    http_port: int
-    data_dir: Path
-    start_timeout: int
-    heap_max: str
-    pagecache: str
-    tx_log_preallocate: bool
+    host: str
+    port: int
+    user: str
+    password_file: Path
+    sslmode: str
+    sslrootcert: Path
+    connect_timeout: int
 
 
 @dataclass(frozen=True)
@@ -208,7 +208,7 @@ class Config:
     """The validated config: every table present, defaults filling what the file omits."""
 
     general: General
-    neo4j: Neo4j
+    server: Server
     scopes: dict[str, Path]
     sources: Sources
     calendar: Calendar
@@ -216,6 +216,11 @@ class Config:
     index: Index
     backup: Backup
     adr: Adr
+    # the [neo4j] table of a config from before the move to PostgreSQL, as it was written: kb
+    # migrate neo4j reads its bolt_port, nothing else does
+    legacy_neo4j: dict[str, Any] = dataclasses.field(
+        default_factory=dict, metadata={"hidden": True}
+    )
 
 
 def config_path(home: Path) -> Path:
@@ -259,16 +264,45 @@ def load(path: Path | None = None, home: Path | None = None) -> Config:
         for kind in ("odoo", "git"):
             if isinstance(mine, dict) and kind in mine:
                 data["sources"][kind] = mine[kind]
+    old_store = data.pop("neo4j", {})
+    if not isinstance(old_store, dict):
+        raise _type_error("neo4j", "table", old_store)
     legacy = False
     sources = data.get("sources")
     if isinstance(sources, dict) and "odoo" in sources:
         sources["odoo"], legacy = _odoo_sources(sources["odoo"], template, home)
     if isinstance(sources, dict) and isinstance(sources.get("git"), dict):
         sources["git"] = _git_sources(sources["git"], git_template, home)
-    cfg = _build(Config, data, home, "")
+    cfg = dataclasses.replace(_build(Config, data, home, ""), legacy_neo4j=old_store)
     _check_odoo_scopes(cfg, legacy=legacy)
     _check_decision_records(cfg)
+    _check_server(cfg.server)
     return cfg
+
+
+# libpq's TLS modes; verify-full is the default, the server's name checked against its
+# certificate, and disable is for a unix socket (a host that is a directory)
+SSLMODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+MAX_PORT = 65535
+HANDLE_RE = re.compile(r"[a-z][a-z0-9_]{0,29}")
+
+
+def _check_server(server: Server) -> None:
+    """``[server] user`` is empty (not set up yet) or a handle; sslmode is libpq's; the port is
+    a port."""
+    if server.user and not HANDLE_RE.fullmatch(server.user):
+        raise ConfigError(
+            f"server.user: {server.user!r} is not a handle: lower case letters, digits and _, "
+            "a letter first, at most 30 characters"
+        )
+    if server.sslmode not in SSLMODES:
+        raise ConfigError(f"server.sslmode: {server.sslmode!r} is not one of {', '.join(SSLMODES)}")
+    if not 0 < server.port <= MAX_PORT:
+        raise ConfigError(f"server.port: {server.port} is not a port")
+    if server.connect_timeout < 1:
+        raise ConfigError(
+            f"server.connect_timeout: {server.connect_timeout} is not a number of seconds"
+        )
 
 
 def _git_sources(raw: dict[str, Any], template: dict[str, Any], home: Path) -> dict[str, Any]:
@@ -429,7 +463,12 @@ def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
 
 def _build[T](cls: type[T], data: dict[str, Any], home: Path, prefix: str) -> T:
     hints = typing.get_type_hints(cls)
-    names = [f.name for f in dataclasses.fields(cls)]  # type: ignore[arg-type]
+    # a field with a default and the hidden mark is no key of the file (Config.legacy_neo4j)
+    names = [
+        f.name
+        for f in dataclasses.fields(cls)  # type: ignore[arg-type]
+        if not f.metadata.get("hidden")
+    ]
     unknown = sorted(set(data) - set(names))
     if unknown:
         raise ConfigError(f"unknown key: {prefix}{unknown[0]}")
@@ -479,7 +518,11 @@ def _type_error(key: str, expected: str, value: Any) -> ConfigError:
 def to_plain(obj: Any) -> Any:
     """Config as nested dicts/lists/str (Paths as strings), for TOML and JSON output."""
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return {f.name: to_plain(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
+        return {
+            f.name: to_plain(getattr(obj, f.name))
+            for f in dataclasses.fields(obj)
+            if not f.metadata.get("hidden")
+        }
     if isinstance(obj, dict):
         return {k: to_plain(v) for k, v in obj.items()}
     if isinstance(obj, tuple):

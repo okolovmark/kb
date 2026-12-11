@@ -1,4 +1,5 @@
 import dataclasses
+import datetime as dt
 import json
 import os
 import threading
@@ -11,7 +12,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from kb import similar, sync_odoo
+from conftest import present
+from kb import db, records, similar, sync_odoo
 from kb.cli import main
 from kb.config import load
 
@@ -257,25 +259,28 @@ def configure(
 def meta(kb_env, source: str = SOURCE) -> dict[str, Any] | None:
     """The status record of one source; ``source=None``: the one of old, ``odoo_sync``."""
     name = "odoo_sync" if source is None else f"odoo_sync:{source}"
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (m:Meta {name: $name}) RETURN m", name=name, database_="neo4j"
-    )
-    return dict(rows[0]["m"]) if rows else None
+    with db.transaction(kb_env.conn) as tx:
+        return db.get_meta(tx, name)
+
+
+def set_meta(kb_env, name: str, **props: Any) -> None:
+    """Merge *props* into the meta row *name* (None removes a key), as a test's hand edit."""
+    with db.transaction(kb_env.conn) as tx:
+        db.set_meta(tx, name, **props)
 
 
 def odoo_tasks(kb_env, scope: str | None = None) -> dict[str, dict[str, Any]]:
     """The odoo tasks by external_id: of one scope, or of every scope."""
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (t:Record:Task {source: 'odoo'}) WHERE $scope IS NULL OR t.scope = $scope "
-        "OPTIONAL MATCH (e:Event)-[:ON]->(t) WITH t, e ORDER BY e.at "
-        "RETURN t, collect(e.kind) AS kinds, collect(e.note) AS notes",
+    rows = kb_env.sql(
+        "SELECT t.*, coalesce((SELECT array_agg(e.kind ORDER BY e.at, e.id) FROM events e "
+        "WHERE e.record_id = t.id), '{}') AS kinds, coalesce((SELECT array_agg(e.note "
+        "ORDER BY e.at, e.id) FILTER (WHERE e.note IS NOT NULL) FROM events e "
+        "WHERE e.record_id = t.id), '{}') AS notes "
+        "FROM records t WHERE t.kind = 'task' AND t.source = 'odoo' "
+        "AND (%(scope)s::text IS NULL OR t.scope = %(scope)s) ORDER BY t.id",
         scope=scope,
-        database_="neo4j",
     )
-    return {
-        r["t"]["external_id"]: {**dict(r["t"]), "kinds": r["kinds"], "notes": r["notes"]}
-        for r in rows
-    }
+    return {r["external_id"]: present(r) for r in rows}
 
 
 def assert_first_run(odoo: FakeOdoo, first) -> None:
@@ -496,12 +501,38 @@ def test_promoted_record_keeps_its_text_and_is_never_closed(kb_env, odoo: FakeOd
     assert meta(kb_env)["untracked"] == 1  # unchanged since the last run: not repeated
 
 
+def legacy_task(kb_env, rid: int, text: str, *, external_id: str | None = None) -> None:
+    """A task under its own id, as kb migrate state made them: title and body the item's text,
+    an age task from its day, source odoo with the Odoo id as the key when it had one."""
+    at = dt.datetime(2026, 9, 8, 16, tzinfo=dt.UTC)
+    with db.transaction(kb_env.conn) as tx:
+        records.create(
+            tx,
+            kind="task",
+            scope="proj",
+            title=text[: records.TITLE_MAX],
+            at=at,
+            body=text,
+            tags=["tooling"],
+            source="odoo" if external_id else "manual",
+            external_id=external_id,
+            schedule={"sched": "age", "anchor": dt.date(2026, 9, 9), "days": "work"},
+            record_id=rid,
+        )
+
+
 def test_migrated_items_are_matched_by_odoo_id_not_closed(kb_env, odoo: FakeOdoo) -> None:
     configure(kb_env, odoo.url)
     runner = CliRunner()
-    fixture = Path(__file__).parent / "fixtures" / "state_sample.md"
-    migrated = runner.invoke(main, ["migrate", "state", str(fixture), "--scope", "proj"])
-    assert migrated.exit_code == 0, migrated.output
+    # two items as the state.md migration of 2026-09 left them: ids kept, the Odoo id as the key
+    legacy_task(
+        kb_env,
+        256,
+        "KIO-1001 the 2,906 parts whose distributor rows sit outside the convention get neither "
+        "update nor new row",
+        external_id="33172",
+    )
+    legacy_task(kb_env, 251, "decide whether product create should render the description")
     odoo.tasks = [
         {
             "id": 33172,
@@ -576,10 +607,12 @@ def test_two_records_on_one_odoo_id_are_both_kept_in_sync(kb_env, odoo: FakeOdoo
     result = runner.invoke(main, ["sync", "odoo"])
     assert result.exit_code == 0, result.output
     assert result.output.strip() == "odoo: 1 open tasks, 0 new, 2 updated, 0 closed"
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (t:Record:Task {source: 'odoo'}) RETURN t ORDER BY t.id", database_="neo4j"
-    )
-    tasks = [dict(r["t"]) for r in rows]
+    tasks = [
+        present(r)
+        for r in kb_env.sql(
+            "SELECT * FROM records WHERE kind = 'task' AND source = 'odoo' ORDER BY id"
+        )
+    ]
     assert [t["id"] for t in tasks] == ids  # no third record
     for t, title in zip(
         tasks, ("first angle on the ticket", "second angle on the ticket"), strict=True
@@ -593,11 +626,13 @@ def test_two_records_on_one_odoo_id_are_both_kept_in_sync(kb_env, odoo: FakeOdoo
     gone = runner.invoke(main, ["sync", "odoo"])
     assert gone.output.strip() == "odoo: 0 open tasks, 0 new, 0 updated, 2 closed"
     closed = odoo_tasks(kb_env)  # keyed by external_id: both share KIO-1500, take the raw rows
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (t:Record:Task {source: 'odoo'}) WHERE t.done_at IS NOT NULL RETURN count(t) AS n",
-        database_="neo4j",
+    assert (
+        kb_env.value(
+            "SELECT count(*) FROM records WHERE kind = 'task' AND source = 'odoo' "
+            "AND done_at IS NOT NULL"
+        )
+        == 2
     )
-    assert rows[0]["n"] == 2
     assert len(closed) == 1
 
 
@@ -867,11 +902,10 @@ BLOCKER = dict(PARENT, id=203, key="KIO-1802", name="The blocker")
 
 
 def links(kb_env) -> list[tuple[str, str, str, str | None]]:
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (a:Record)-[l:BLOCKS|PART_OF]->(b:Record) "
-        "RETURN a.external_id AS a, type(l) AS t, b.external_id AS b, l.origin AS origin "
-        "ORDER BY a, t, b",
-        database_="neo4j",
+    rows = kb_env.sql(
+        "SELECT a.external_id AS a, l.type AS t, b.external_id AS b, l.origin FROM links l "
+        "JOIN records a ON a.id = l.a JOIN records b ON b.id = l.b "
+        "WHERE l.type IN ('BLOCKS', 'PART_OF') ORDER BY a, t, b"
     )
     return [(r["a"], r["t"], r["b"], r["origin"]) for r in rows]
 
@@ -974,7 +1008,7 @@ def test_brief_estimate_and_open_questions_are_kept_and_refreshed(kb_env, odoo: 
 
 
 def test_a_brief_does_not_rank_the_duplicate_candidates(kb_env, odoo: FakeOdoo) -> None:
-    """kb add takes Lucene's top candidates, then decides on titles and summaries: a brief full
+    """kb add takes the search's top candidates, then decides on titles and summaries: a brief full
     of the same words must not push the closer record out of them. One candidate makes the
     ranking visible: the brief alone would put the synced task first."""
     title = "Widget split delivery dates"
@@ -1360,10 +1394,14 @@ def test_a_flat_odoo_table_syncs_as_before_and_takes_its_status_over(
     """A config of old: one [sources.odoo], and the one status record (:Meta {odoo_sync})."""
     auth = write_auth(kb_env.home / "odoo-auth", "secret")
     write_sources(kb_env, source_table(None, "http://127.0.0.1:1", auth))
-    kb_env.driver.execute_query(
-        "CREATE (:Meta {name: 'odoo_sync', at: datetime('2026-09-13T01:00:00Z'), ok: false, "
-        "error: 'old failure', count: 7, untracked: 0})",
-        database_="neo4j",
+    set_meta(
+        kb_env,
+        "odoo_sync",
+        at=dt.datetime(2026, 9, 13, 1, tzinfo=dt.UTC),
+        ok=False,
+        error="old failure",
+        count=7,
+        untracked=0,
     )
     runner = CliRunner()
     today = runner.invoke(main, ["today"]).output.splitlines()  # from proj
@@ -1469,22 +1507,22 @@ def odoo_adr() -> Iterator[FakeOdoo]:
 
 def decisions(kb_env) -> dict[str, dict[str, Any]]:
     """The decision records by key, with their events' kinds and notes."""
-    rows, _, _ = kb_env.driver.execute_query(
-        "MATCH (r:Record:Adr) OPTIONAL MATCH (e:Event)-[:ON]->(r) WITH r, e ORDER BY e.at, e.seq "
-        "RETURN r, collect(e.kind) AS kinds, collect(e.note) AS notes",
-        database_="neo4j",
+    rows = kb_env.sql(
+        "SELECT r.*, coalesce((SELECT array_agg(e.kind ORDER BY e.at, e.id) FROM events e "
+        "WHERE e.record_id = r.id), '{}') AS kinds, coalesce((SELECT array_agg(e.note "
+        "ORDER BY e.at, e.id) FILTER (WHERE e.note IS NOT NULL) FROM events e "
+        "WHERE e.record_id = r.id), '{}') AS notes "
+        "FROM records r WHERE r.kind = 'adr'"
     )
-    return {
-        r["r"]["external_id"]: {**dict(r["r"]), "kinds": r["kinds"], "notes": r["notes"]}
-        for r in rows
-    }
+    return {r["external_id"]: present(r) for r in rows}
 
 
 def edges(kb_env, rel: str) -> set[tuple[str, str, str | None]]:
-    rows, _, _ = kb_env.driver.execute_query(
-        f"MATCH (a:Record:Adr)-[l:{rel}]->(b:Record:Adr) "
-        "RETURN a.external_id AS a, b.external_id AS b, l.origin AS origin",
-        database_="neo4j",
+    rows = kb_env.sql(
+        "SELECT a.external_id AS a, b.external_id AS b, l.origin FROM links l "
+        "JOIN records a ON a.id = l.a JOIN records b ON b.id = l.b "
+        "WHERE l.type = %(rel)s AND a.kind = 'adr' AND b.kind = 'adr'",
+        rel=rel,
     )
     return {(r["a"], r["b"], r["origin"]) for r in rows}
 
@@ -1686,20 +1724,12 @@ def check(runner: CliRunner, *args: str) -> tuple[int, list[str]]:
 
 def age_copy(kb_env, hours: int, *, ok: bool | None = None) -> None:
     """Move the source's last success (and, for an ok status, its last run) *hours* back."""
-    kb_env.driver.execute_query(
-        "MATCH (m:Meta {name: $name}) SET m.ok_at = m.ok_at - duration({hours: $hours}) "
-        "WITH m WHERE m.ok SET m.at = m.ok_at",
-        name=f"odoo_sync:{SOURCE}",
-        hours=hours,
-        database_="neo4j",
-    )
+    name = f"odoo_sync:{SOURCE}"
+    found = meta(kb_env, SOURCE)
+    ok_at = found["ok_at"] - dt.timedelta(hours=hours)
+    set_meta(kb_env, name, ok_at=ok_at, **({"at": ok_at} if found["ok"] else {}))
     if ok is not None:
-        kb_env.driver.execute_query(
-            "MATCH (m:Meta {name: $name}) SET m.ok = $ok",
-            name=f"odoo_sync:{SOURCE}",
-            ok=ok,
-            database_="neo4j",
-        )
+        set_meta(kb_env, name, ok=ok)
 
 
 def test_a_scope_without_a_source_of_decision_records_is_said_unavailable(
@@ -1790,11 +1820,7 @@ def test_an_odoo_without_the_model_and_a_copy_never_made_are_unavailable(
         "there, or bind the scope to the source that keeps the records"
     ]
     # an older kb's status says nothing of decision records: the empty scope speaks
-    kb_env.driver.execute_query(
-        "MATCH (m:Meta {name: $name}) REMOVE m.decision_model, m.ok_at",
-        name=f"odoo_sync:{SOURCE}",
-        database_="neo4j",
-    )
+    set_meta(kb_env, f"odoo_sync:{SOURCE}", decision_model=None, ok_at=None)
     code, lines = check(runner)
     assert code == 1
     assert lines == [
@@ -1828,7 +1854,7 @@ def test_a_failed_sync_warns_with_the_copy_s_age_until_the_limit(
     assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
     state = meta(kb_env)
     assert state["ok"] is False and state["ok_at"] == synced and state["at"] > synced
-    at, ok_at = (f"{v.to_native():%Y-%m-%d %H:%M}Z" for v in (state["at"], synced))
+    at, ok_at = (f"{v:%Y-%m-%d %H:%M}Z" for v in (state["at"], synced))
     error = state["error"]
     out_of_date = (
         f"decision records may be out of date: the last sync of the Odoo source work failed at "
@@ -1845,7 +1871,7 @@ def test_a_failed_sync_warns_with_the_copy_s_age_until_the_limit(
     assert shown.exit_code == 0 and shown.stderr == f"kb show: {out_of_date}\n"
 
     age_copy(kb_env, 25)
-    ok_at = f"{meta(kb_env)['ok_at'].to_native():%Y-%m-%d %H:%M}Z"
+    ok_at = f"{meta(kb_env)['ok_at']:%Y-%m-%d %H:%M}Z"
     code, lines = check(runner)
     assert code == 1
     assert lines == [
@@ -1860,11 +1886,7 @@ def test_a_failed_sync_warns_with_the_copy_s_age_until_the_limit(
 
     # a sync that succeeded long ago and never ran since: old, not failed
     age_copy(kb_env, 0, ok=True)
-    kb_env.driver.execute_query(
-        "MATCH (m:Meta {name: $name}) SET m.at = m.ok_at",
-        name=f"odoo_sync:{SOURCE}",
-        database_="neo4j",
-    )
+    set_meta(kb_env, f"odoo_sync:{SOURCE}", at=meta(kb_env, SOURCE)["ok_at"])
     code, lines = check(runner)
     assert code == 1
     assert lines[0].endswith(", 3 days old (limit 48 h). Fix: kb sync odoo")

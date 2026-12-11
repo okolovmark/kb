@@ -16,10 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from neo4j import ManagedTransaction
-
 from kb import adr, glossary, records, sync_odoo, tags
 from kb.config import Config, GitSource, git_path
+from kb.db import Tx
 
 ADR_DIR = "docs/adr"
 ORIGIN = "git-sync"
@@ -263,13 +262,13 @@ def meta_name(source: str) -> str:
     return f"{META_NAME}:{source}"
 
 
-def read_status(tx: ManagedTransaction, source: str) -> dict[str, Any] | None:
+def read_status(tx: Tx, source: str) -> dict[str, Any] | None:
     """The outcome of the source's last run, None before its first."""
     return records.get_meta(tx, meta_name(source))
 
 
 def write_meta(
-    tx: ManagedTransaction,
+    tx: Tx,
     source: str,
     at: dt.datetime,
     *,
@@ -303,7 +302,7 @@ def fetch(cfg: Config, source: GitSource) -> Fetched:
 
 
 def upsert(
-    tx: ManagedTransaction,
+    tx: Tx,
     files: list[AdrFile],
     cfg: Config,
     source: GitSource,
@@ -350,7 +349,7 @@ def upsert(
 
 
 def upsert_terms(
-    tx: ManagedTransaction,
+    tx: Tx,
     text: str | None,
     cfg: Config,
     source: GitSource,

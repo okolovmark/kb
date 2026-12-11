@@ -16,12 +16,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from neo4j import ManagedTransaction
-
 from kb import adr, records, similar, tags
 from kb.calendar import local_date
 from kb.changes import Change
 from kb.config import LEGACY_SOURCE, Config, OdooSource
+from kb.db import Tx
 
 # the one status record of the configs before named sources: the status of the source
 # `default` (what a flat [sources.odoo] loads as) until that source's first run renames it
@@ -463,7 +462,7 @@ def fetch_decisions(
     return rows
 
 
-def known_decisions(tx: ManagedTransaction, scope: str) -> dict[str, str | None]:
+def known_decisions(tx: Tx, scope: str) -> dict[str, str | None]:
     """``{Odoo id: write_date stored}`` of the decision records an Odoo source holds in *scope*."""
     return {
         rec.odoo_id: rec.odoo_write_date
@@ -601,7 +600,7 @@ class _Plan:
 
 
 def upsert(
-    tx: ManagedTransaction,
+    tx: Tx,
     rows: list[dict[str, Any]],
     cfg: Config,
     source: OdooSource,
@@ -684,7 +683,7 @@ def upsert(
 
 
 def upsert_decisions(
-    tx: ManagedTransaction,
+    tx: Tx,
     rows: list[dict[str, Any]],
     cfg: Config,
     source: OdooSource,
@@ -773,7 +772,7 @@ def _vocabulary(cfg: Config, scope: str) -> tags.Vocabulary:
 
 
 def _close_vanished(
-    tx: ManagedTransaction,
+    tx: Tx,
     existing: list[records.Record],
     matched: set[int],
     *,
@@ -797,7 +796,7 @@ def _close_vanished(
 
 
 def _create(
-    tx: ManagedTransaction,
+    tx: Tx,
     props: dict[str, Any],
     scope: str,
     at: dt.datetime,
@@ -853,7 +852,7 @@ def _plan(current: records.Record, props: dict[str, Any], history: list[records.
 
 
 def _apply(
-    tx: ManagedTransaction,
+    tx: Tx,
     plan: _Plan,
     *,
     at: dt.datetime,
@@ -880,15 +879,11 @@ def _apply(
         records.touch(tx, current.id, at, synced_at=at, **changed)
     else:
         records.mark_synced(tx, current.id, at)
-        tx.run(
-            "MATCH (r:Record {id: $id}) SET r += $props",
-            id=current.id,
-            props=changed,
-        )
+        records.update(tx, current.id, changed)
 
 
 def _sync_links(
-    tx: ManagedTransaction,
+    tx: Tx,
     by_odoo: dict[int, list[records.Record]],
     props_of: dict[int, dict[str, Any]],
     at: dt.datetime,
@@ -980,7 +975,7 @@ def describe(current: records.Record, changed: dict[str, Any]) -> list[str]:
 
 
 def _check_duplicate(
-    tx: ManagedTransaction,
+    tx: Tx,
     corpus: similar.Corpus,
     rec: records.Record,
     *,
@@ -1006,13 +1001,14 @@ def _check_duplicate(
         result.duplicates.append(Duplicate(rec, found[0].record, key, found[0].similarity))
 
 
-def _odoo_tasks(tx: ManagedTransaction, scope: str) -> list[records.Record]:
+def _odoo_tasks(tx: Tx, scope: str) -> list[records.Record]:
     """The odoo tasks of one scope: the records of the source bound to it."""
-    rows = tx.run(
-        "MATCH (t:Record:Task {source: 'odoo', scope: $scope}) RETURN t ORDER BY t.id",
-        scope=scope,
+    rows = tx.all(
+        "SELECT * FROM records WHERE kind = 'task' AND source = 'odoo' AND scope = %(scope)s "
+        "ORDER BY id",
+        {"scope": scope},
     )
-    return [records.Record.from_node(row["t"]) for row in rows]
+    return [records.Record.from_row(row) for row in rows]
 
 
 def meta_name(source: str) -> str:
@@ -1020,7 +1016,7 @@ def meta_name(source: str) -> str:
     return f"{LEGACY_META_NAME}:{source}"
 
 
-def read_status(tx: ManagedTransaction, source: str) -> dict[str, Any] | None:
+def read_status(tx: Tx, source: str) -> dict[str, Any] | None:
     """The outcome of the source's last run, None before its first; the source ``default``
     reads the legacy record until its first run renames it."""
     found = records.get_meta(tx, meta_name(source))
@@ -1030,7 +1026,7 @@ def read_status(tx: ManagedTransaction, source: str) -> dict[str, Any] | None:
 
 
 def write_meta(
-    tx: ManagedTransaction,
+    tx: Tx,
     source: str,
     at: dt.datetime,
     *,
@@ -1047,11 +1043,10 @@ def write_meta(
     check tells a project without decision records from a copy that never came. The first run
     of the source ``default`` takes the legacy record over, counts and all."""
     if source == LEGACY_SOURCE:
-        tx.run(
-            "MATCH (m:Meta {name: $legacy}) "
-            "WHERE NOT EXISTS { MATCH (:Meta {name: $name}) } SET m.name = $name",
-            legacy=LEGACY_META_NAME,
-            name=meta_name(source),
+        tx.exec(
+            "UPDATE meta SET name = %(name)s WHERE name = %(legacy)s "
+            "AND NOT EXISTS (SELECT 1 FROM meta WHERE name = %(name)s)",
+            {"legacy": LEGACY_META_NAME, "name": meta_name(source)},
         )
     props: dict[str, Any] = {"at": at, "ok": ok, "error": error}
     if ok:

@@ -1,12 +1,13 @@
 ---
-state: accepted
+state: superseded
 date: 2026-09-11
 areas: [kb]
 ---
 # 0001 Neo4j Community is the canonical store
 
 Date: 2026-09-11
-Status: accepted
+Status: superseded by [0013](0013-one-postgresql-server-a-database-per-developer.md) (one PostgreSQL server for the team, a
+database per developer: Neo4j Community has one database and no roles)
 
 ## Context
 

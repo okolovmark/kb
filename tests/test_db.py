@@ -1,177 +1,161 @@
-import time
-from concurrent.futures import ThreadPoolExecutor
+"""The PostgreSQL layer: schema bootstrap, the id counter, the search index the trigger keeps,
+the tokenizer in SQL and in Python, meta rows."""
+
+import datetime as dt
+import threading
 
 import pytest
-from neo4j import Driver
-from neo4j.exceptions import AuthError, ServiceUnavailable
 
-from kb.db import (
-    COUNTER_START,
-    FULLTEXT_CREATE,
-    REQUIRED_CONSTRAINTS,
-    REQUIRED_INDEXES,
-    allocate_id,
-    bootstrap_schema,
-    constraint_names,
-    counter_value,
-    fulltext_definitions,
-    index_names,
-    schema_present,
-    stale_indexes,
-    wait_for_database,
+from kb import db
+
+AT = dt.datetime(2026, 9, 14, 8, tzinfo=dt.UTC)
+
+
+def insert(env, rid: int, **cols) -> None:
+    values = {"id": rid, "kind": "note", "scope": "proj", "title": f"record {rid}"} | cols
+    names = ", ".join(values)
+    marks = ", ".join(f"%({k})s" for k in values)
+    env.sql(
+        f"INSERT INTO records ({names}, created_at, updated_at) VALUES ({marks}, %(at)s, %(at)s)",
+        **values,
+        at=AT,
+    )
+
+
+def test_bootstrap_is_idempotent_and_complete(kb_env):
+    assert db.bootstrap_schema(kb_env.conn) == []
+    assert db.bootstrap_schema(kb_env.conn) == []
+    with db.transaction(kb_env.conn) as tx:
+        assert db.schema_present(tx)
+        assert db.counter_value(tx) == db.COUNTER_START
+    tables = {r["tablename"] for r in kb_env.sql("SELECT tablename FROM pg_tables")}
+    assert {*db.DERIVED_TABLES, "meta", "counters"} <= tables
+    secured = {
+        r["relname"] for r in kb_env.sql("SELECT relname FROM pg_class WHERE relrowsecurity")
+    }
+    assert set(db.DERIVED_TABLES) <= secured
+
+
+class _Rollback(Exception):  # noqa: N818 - a way out, not an error
+    """Raised to leave a transaction without committing it."""
+
+
+def test_schema_absent_when_a_table_is_missing(kb_env):
+    with pytest.raises(_Rollback), db.transaction(kb_env.conn) as tx:
+        tx.exec("DROP TABLE field_lengths")
+        assert not db.schema_present(tx)
+        raise _Rollback
+    with db.transaction(kb_env.conn) as tx:
+        assert db.schema_present(tx)
+
+
+def test_counter_serializes_concurrent_writers(kb_env):
+    start = kb_env.value("SELECT value FROM counters")
+
+    def allocate(out: list[int]) -> None:
+        with kb_env.server.as_developer("mark") as conn:
+            conn.autocommit = False
+            for _ in range(20):
+                with db.transaction(conn) as tx:
+                    out.append(db.next_id(tx))
+
+    results: list[list[int]] = [[] for _ in range(5)]
+    threads = [threading.Thread(target=allocate, args=(r,)) for r in results]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    ids = sorted(i for r in results for i in r)
+    assert ids == list(range(start + 1, start + 101))
+
+
+def test_a_rolled_back_transaction_gives_its_id_back(kb_env):
+    start = kb_env.value("SELECT value FROM counters")
+    with pytest.raises(RuntimeError), db.transaction(kb_env.conn) as tx:
+        assert db.next_id(tx) == start + 1
+        raise RuntimeError
+    with db.transaction(kb_env.conn) as tx:
+        assert db.next_id(tx) == start + 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "stock.picking _compute_state ODOO-1700 can't won’t a:b",  # noqa: RUF001
+        "Hyphen-split, slash/split and plus+split; 3.14 v2.0",
+        "Кириллица: Склад и ОСТАТКИ, ёлка",
+        "__init__ x__y trailing. dots.. 'quoted' Mixed_Case_Word",
+        "",
+    ],
 )
-
-# record_text as kb created it before 2026-10-22: no summary, the server's default analyzer
-OLD_RECORD_TEXT = "CREATE FULLTEXT INDEX record_text FOR (r:Record) ON EACH [r.title, r.body]"
-
-
-def test_bootstrap_schema_is_idempotent(driver: Driver) -> None:
-    bootstrap_schema(driver)
-    bootstrap_schema(driver)
-    assert constraint_names(driver) >= REQUIRED_CONSTRAINTS
-    assert index_names(driver) >= REQUIRED_INDEXES
-    assert schema_present(driver)
-    records, _, _ = driver.execute_query(
-        "MATCH (c:Counter) RETURN count(c) AS n", database_="neo4j"
-    )
-    assert records[0]["n"] == 1
-    records, _, _ = driver.execute_query(
-        "SHOW CONSTRAINTS YIELD name, type, labelsOrTypes, properties "
-        "WHERE name IN ['record_id', 'record_slug'] RETURN name, type, labelsOrTypes, properties",
-        database_="neo4j",
-    )
-    rows = {r["name"]: (r["type"], r["labelsOrTypes"], r["properties"]) for r in records}
-    assert rows["record_id"] == ("NODE_PROPERTY_UNIQUENESS", ["Record"], ["id"])
-    assert rows["record_slug"] == ("NODE_PROPERTY_UNIQUENESS", ["Record"], ["slug"])
+def test_the_sql_tokenizer_is_the_python_one(kb_env, text):
+    rows = kb_env.sql("SELECT kb_tokens(%(t)s) AS t", t=text)
+    assert [r["t"] for r in rows] == db.tokens(text)
 
 
-def test_next_id_is_serialized_across_threads(driver: Driver) -> None:
-    bootstrap_schema(driver)
-    start = counter_value(driver)
-    assert start is not None and start >= COUNTER_START
+def test_the_trigger_indexes_a_record_and_follows_edits(kb_env):
+    insert(kb_env, 1, title="Stock picking", summary=None, body="picking picking pack")
 
-    def worker() -> list[int]:
-        return [allocate_id(driver) for _ in range(5)]
+    def postings():
+        return {
+            (r["field"], r["term"]): r["tf"]
+            for r in kb_env.sql("SELECT field, term, tf FROM postings WHERE record_id = 1")
+        }
 
-    with ThreadPoolExecutor(max_workers=20) as pool:
-        futures = [pool.submit(worker) for _ in range(20)]
-        ids = [value for future in futures for value in future.result()]
+    def lengths():
+        return {
+            r["field"]: r["dl"]
+            for r in kb_env.sql("SELECT field, dl FROM field_lengths WHERE record_id = 1")
+        }
 
-    assert len(ids) == 100
-    assert sorted(ids) == list(range(start + 1, start + 101))
-    assert counter_value(driver) == start + 100
-
-
-class FlakyDriver:
-    """execute_query raises the queued exceptions in order, then succeeds."""
-
-    def __init__(self, *failures: Exception) -> None:
-        self.failures = list(failures)
-        self.calls = 0
-
-    def execute_query(self, *_args, **_kwargs):
-        self.calls += 1
-        if self.failures:
-            raise self.failures.pop(0)
-        return ([], None, [])
-
-
-def test_wait_for_database_fails_fast_on_auth_error() -> None:
-    driver = FlakyDriver(AuthError("bad password"))
-    started = time.monotonic()
-    with pytest.raises(AuthError):
-        wait_for_database(driver, timeout=30)
-    assert time.monotonic() - started < 1
-    assert driver.calls == 1
+    assert postings() == {
+        ("title", "stock"): 1,
+        ("title", "picking"): 1,
+        ("body", "picking"): 2,
+        ("body", "pack"): 1,
+    }
+    assert lengths() == {"title": 2, "body": 3}
+    kb_env.sql("UPDATE records SET summary = 'one line', body = '' WHERE id = 1")
+    assert postings() == {
+        ("title", "stock"): 1,
+        ("title", "picking"): 1,
+        ("summary", "one"): 1,
+        ("summary", "line"): 1,
+    }
+    assert lengths() == {"title": 2, "summary": 2}
+    kb_env.sql("UPDATE records SET brief = 'the brief', pinned = true WHERE id = 1")
+    assert lengths() == {"title": 2, "summary": 2, "brief": 2}
+    kb_env.sql("DELETE FROM records WHERE id = 1")
+    assert postings() == {}
+    assert lengths() == {}
 
 
-def test_wait_for_database_retries_transient_errors_until_the_deadline() -> None:
-    driver = FlakyDriver(ServiceUnavailable("starting"), ServiceUnavailable("starting"))
-    wait_for_database(driver, timeout=10)
-    assert driver.calls == 3
-
-    stuck = FlakyDriver(*[ServiceUnavailable("down")] * 50)
-    with pytest.raises(TimeoutError, match="not ready after 0s") as info:
-        wait_for_database(stuck, timeout=0)
-    assert isinstance(info.value.__cause__, ServiceUnavailable)
+def test_raw_sql_writes_are_indexed_too(kb_env):
+    insert(kb_env, 7, title="Written by hand")
+    kb_env.sql("UPDATE records SET id = 8 WHERE id = 7")
+    assert kb_env.value("SELECT count(*) FROM postings WHERE record_id = 8") == 3
+    assert kb_env.value("SELECT count(*) FROM postings WHERE record_id = 7") == 0
 
 
-def _hits(driver: Driver, query: str) -> list[int]:
-    records, _, _ = driver.execute_query(
-        "CALL db.index.fulltext.queryNodes('record_text', $q) YIELD node RETURN node.id AS id",
-        q=query,
-        database_="neo4j",
-    )
-    return [r["id"] for r in records]
+def test_meta_round_trip(kb_env):
+    with db.transaction(kb_env.conn) as tx:
+        db.set_meta(tx, "odoo_sync:x", at=AT, ok=True, error=None, count=3)
+        db.set_meta(tx, "odoo_sync:x", error="boom", count=None)
+        assert db.get_meta(tx, "odoo_sync:x") == {
+            "name": "odoo_sync:x",
+            "at": AT,
+            "ok": True,
+            "error": "boom",
+        }
+        assert db.get_meta(tx, "nothing") is None
 
 
-def test_full_text_index_covers_summary_and_brief_with_the_default_analyzer(
-    driver: Driver,
-) -> None:
-    bootstrap_schema(driver)
-    assert fulltext_definitions(driver)["record_text"] == (
-        ["Record"],
-        ["title", "summary", "body", "brief"],
-        "standard-no-stop-words",
-    )
-    assert stale_indexes(driver) == []
+@pytest.mark.parametrize("handle", ["mark", "ivan_2", "a"])
+def test_handles(handle):
+    assert db.role_name(handle) == f"kb_{handle}"
 
 
-def test_the_index_without_the_brief_is_stale(driver: Driver) -> None:
-    """The definition of the release before the synced brief: kb-setup rebuilds it."""
-    bootstrap_schema(driver)
-    driver.execute_query("DROP INDEX record_text", database_="neo4j")
-    driver.execute_query(
-        "CREATE FULLTEXT INDEX record_text FOR (r:Record) ON EACH [r.title, r.summary, r.body] "
-        "OPTIONS {indexConfig: {`fulltext.analyzer`: 'standard-no-stop-words'}}",
-        database_="neo4j",
-    )
-    try:
-        assert stale_indexes(driver) == ["record_text"]
-        assert bootstrap_schema(driver) == ["record_text"]
-    finally:
-        bootstrap_schema(driver)
-    assert stale_indexes(driver) == []
-
-
-def test_a_stale_full_text_index_is_rebuilt_and_waited_for(driver: Driver) -> None:
-    bootstrap_schema(driver)
-    driver.execute_query("DROP INDEX record_text", database_="neo4j")
-    driver.execute_query(OLD_RECORD_TEXT, database_="neo4j")
-    driver.execute_query(
-        "CREATE (:Record {id: -1, title: 'crossing', summary: 'zebra', body: ''})",
-        database_="neo4j",
-    )
-    try:
-        driver.execute_query("CALL db.awaitIndexes(60)", database_="neo4j")
-        assert stale_indexes(driver) == ["record_text"]
-        assert schema_present(driver)  # present by name, which is all IF NOT EXISTS looks at
-        driver.execute_query(FULLTEXT_CREATE, database_="neo4j")  # a silent no-op
-        assert stale_indexes(driver) == ["record_text"]
-        # until kb-setup runs, search keeps answering from the old index
-        assert _hits(driver, "crossing") == [-1]
-        assert _hits(driver, "zebra") == []
-
-        assert bootstrap_schema(driver) == ["record_text"]
-        assert stale_indexes(driver) == []
-        assert _hits(driver, "zebra") == [-1]  # online and complete on return
-        assert bootstrap_schema(driver) == []
-    finally:
-        driver.execute_query("MATCH (r:Record {id: -1}) DETACH DELETE r", database_="neo4j")
-        bootstrap_schema(driver)
-
-
-def test_another_analyzer_is_stale_too(driver: Driver) -> None:
-    bootstrap_schema(driver)
-    driver.execute_query("DROP INDEX record_text", database_="neo4j")
-    driver.execute_query(
-        "CREATE FULLTEXT INDEX record_text FOR (r:Record) "
-        "ON EACH [r.title, r.summary, r.body, r.brief] "
-        "OPTIONS {indexConfig: {`fulltext.analyzer`: 'english'}}",
-        database_="neo4j",
-    )
-    try:
-        assert stale_indexes(driver) == ["record_text"]
-    finally:
-        bootstrap_schema(driver)
-    assert stale_indexes(driver) == []
+@pytest.mark.parametrize("handle", ["", "Mark", "2mark", "mark-x", "a" * 31, "kb mark"])
+def test_bad_handles(handle):
+    with pytest.raises(db.DbError, match="not a handle"):
+        db.check_handle(handle)

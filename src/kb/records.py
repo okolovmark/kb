@@ -1,7 +1,6 @@
-"""Records, events, links and the task commands' bookkeeping, over one Neo4j transaction each."""
+"""Records, events, links and the task commands' bookkeeping, over one transaction each."""
 
 import datetime as dt
-import itertools
 import json
 import os
 import re
@@ -9,18 +8,14 @@ from dataclasses import dataclass, field, fields
 from typing import Any
 
 from dateutil.rrule import rrulestr
-from neo4j import ManagedTransaction
-from neo4j.exceptions import Neo4jError
-from neo4j.graph import Node
-from neo4j.time import Date, DateTime
+from psycopg import sql
 
-from kb import urgency
+from kb import db, urgency
 from kb.calendar import local_date
 from kb.config import Config
-from kb.db import COUNTER_NAME, FULLTEXT_INDEX, next_id
+from kb.db import COUNTER_NAME, SEARCH_FIELDS, Tx, next_id
 
 KINDS = ("task", "note", "howto", "feedback", "reference", "decision", "adr", "term", "session")
-LABELS = {kind: kind.capitalize() for kind in KINDS}
 SCHEDULES = ("hard", "soft", "window", "age", "once")
 DAYS = ("work", "off", "any")
 # where a record's truth lives: kb itself, an Odoo, or a git repository (decision records,
@@ -63,31 +58,23 @@ SLUG_MAX = 60
 SESSION_SLUG = re.compile(r"^\d{4}-\d{2}-\d{2}-\d+$")
 SESSION_WINDOW = dt.timedelta(hours=24)
 WINDOW_ALIASES = {"weekend": "FREQ=WEEKLY;BYDAY=SA,SU", "sat,sun": "FREQ=WEEKLY;BYDAY=SA,SU"}
-REL_PATTERN = "|".join(REL_TYPES)
 # what kb context reads; kb consolidate and kb index leave decision records (adr) and
 # glossary terms (term) out
 KNOWLEDGE_KINDS = ("note", "howto", "feedback", "reference", "decision", "adr", "term")
-# Lucene query syntax: escaped, a title is searched as the words it is made of
-LUCENE_SPECIAL = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
-LUCENE_OPERATORS = re.compile(r"\b(AND|OR|NOT|TO)\b")
-# tiebreaker for events written at the same instant in one command (shown + done)
-_SEQ = itertools.count()
+# HANDLE:ID, a record in another developer's kb (docs/adr/0013)
+OTHER_KB = re.compile(r"^[a-z][a-z0-9_]{0,29}:[^:]+$")
+# BM25 (docs/adr/0013): k1 and b as Lucene's defaults
+BM25_K1 = 1.2
+BM25_B = 0.75
 
 
 class RecordError(ValueError):
     """A domain error the CLI prints as one line."""
 
 
-def to_py(value: Any) -> Any:
-    """Driver temporal values to stdlib ones; everything else unchanged."""
-    if isinstance(value, DateTime | Date):
-        return value.to_native()
-    return value
-
-
 @dataclass
 class Record:
-    """One ``(:Record)`` node; schedule fields are set on tasks only."""
+    """One row of ``records``; schedule fields are set on tasks only."""
 
     id: int
     kind: str
@@ -142,12 +129,10 @@ class Record:
     title_hint: str | None = None
 
     @classmethod
-    def from_node(cls, node: Node) -> Record:
-        """Build from a driver node, ignoring properties this version does not know. A record
-        pinned before the levels has no ``pin_level`` and reads as normal; an unpinned one has
-        none."""
-        names = {f.name for f in fields(cls)}
-        data = {k: to_py(v) for k, v in node.items() if k in names}
+    def from_row(cls, row: dict[str, Any]) -> Record:
+        """Build from a row of ``records``, other keys of the row ignored. A record pinned
+        without a level reads as normal; an unpinned one has none."""
+        data = {k: v for k, v in row.items() if k in RECORD_COLUMNS}
         data["pin_level"] = (data.get("pin_level") or "normal") if data.get("pinned") else None
         return cls(**data)
 
@@ -162,7 +147,7 @@ class Record:
 
 @dataclass
 class Event:
-    """One ``(:Event)-[:ON]->(:Record)`` node."""
+    """One row of ``events``."""
 
     kind: str
     at: dt.datetime
@@ -171,9 +156,8 @@ class Event:
     session: str | None = None
 
     @classmethod
-    def from_node(cls, node: Node) -> Event:
-        names = {f.name for f in fields(cls)}
-        return cls(**{k: to_py(v) for k, v in node.items() if k in names})
+    def from_row(cls, row: dict[str, Any]) -> Event:
+        return cls(**{k: v for k, v in row.items() if k in EVENT_COLUMNS})
 
     @property
     def data(self) -> dict[str, Any]:
@@ -198,6 +182,43 @@ class Link:
     direction: str
     other: Record
     hop: int = 1
+
+
+RECORD_COLUMNS = frozenset(f.name for f in fields(Record))
+EVENT_COLUMNS = frozenset(f.name for f in fields(Event))
+# a column that holds no NULL: writing None to it writes its default, as removing the property
+# did in the graph
+NOT_NULL_DEFAULTS: dict[str, Any] = {
+    "body": "",
+    "pinned": False,
+    "tags": [],
+    "source": "manual",
+    "skips": 0,
+    "backlog": False,
+    "odoo_tags": [],
+    "task_keys": [],
+    "synced_tags": [],
+    "no_summary": False,
+}
+# the view filter every listing shares: None (every scope) or the scopes named
+IN_VIEW = "(%(scopes)s::text[] IS NULL OR r.scope = ANY(%(scopes)s::text[]))"
+
+
+def viewed(text: str) -> sql.Composed:
+    """*text* with ``{view}`` standing for IN_VIEW, as a query of its own."""
+    return sql.SQL(text).format(view=sql.SQL(IN_VIEW))
+
+
+def columns(props: dict[str, Any]) -> dict[str, Any]:
+    """*props* checked against the columns of ``records``, None replaced by the default of a
+    column that holds no NULL."""
+    unknown = sorted(set(props) - RECORD_COLUMNS)
+    if unknown:
+        raise RecordError(f"unknown record field {unknown[0]!r}")
+    return {
+        k: (NOT_NULL_DEFAULTS[k] if v is None and k in NOT_NULL_DEFAULTS else v)
+        for k, v in props.items()
+    }
 
 
 # --- validation -------------------------------------------------------------------------
@@ -237,6 +258,18 @@ def read_only(rec: Record, what: str) -> None:
         f"[{rec.id}] {name} is a read-only copy: {what} it in {place}, the next kb sync "
         f"{rec.source} brings it here"
     )
+
+
+def check_mergeable(dup: Record, keep: Record) -> None:
+    """A personal record merges into a personal one only, and a shared one into a shared one: a
+    merge moves the events (old titles and bodies among them) and the links, and the team reads
+    a shared record's (docs/adr/0013)."""
+    if (dup.scope == "personal") != (keep.scope == "personal"):
+        raise RecordError(
+            f"[{dup.id}] is in scope {dup.scope} and [{keep.id}] in {keep.scope}: a personal "
+            "record and a shared one do not merge, the personal history would reach the team; "
+            f"kb append {keep.id} what matters, then kb archive {dup.id}"
+        )
 
 
 def check_pin_level(level: str) -> str:
@@ -352,11 +385,11 @@ def default_days(scope: str) -> str:
 # --- read -------------------------------------------------------------------------------
 
 
-def get(tx: ManagedTransaction, record_id: int) -> Record:
-    node = tx.run("MATCH (r:Record {id: $id}) RETURN r", id=record_id).single()
-    if node is None:
+def get(tx: Tx, record_id: int) -> Record:
+    row = tx.one("SELECT * FROM records WHERE id = %(id)s", {"id": record_id})
+    if row is None:
         raise RecordError(f"no record {record_id}")
-    return Record.from_node(node["r"])
+    return Record.from_row(row)
 
 
 def check_visible(rec: Record, scopes: list[str] | None) -> Record:
@@ -369,20 +402,27 @@ def check_visible(rec: Record, scopes: list[str] | None) -> Record:
     return rec
 
 
-def resolve(tx: ManagedTransaction, ref: str, scopes: list[str] | None = None) -> Record:
+def resolve(tx: Tx, ref: str, scopes: list[str] | None = None) -> Record:
     """A record by integer id, slug or key (``external_id``: a ticket's, a decision record's),
     inside the view *scopes* (None = every scope). A slug is lower case and a key is not, so
     the two never meet; a key several records in the view carry is refused, naming them."""
     if ref.isdigit():
         return check_visible(get(tx, int(ref)), scopes)
-    node = tx.run("MATCH (r:Record {slug: $slug}) RETURN r", slug=ref).single()
-    if node is not None:
-        return check_visible(Record.from_node(node["r"]), scopes)
+    row = tx.one("SELECT * FROM records WHERE slug = %(slug)s", {"slug": ref})
+    if row is not None:
+        return check_visible(Record.from_row(row), scopes)
     keyed = [
-        Record.from_node(row["r"])
-        for row in tx.run("MATCH (r:Record {external_id: $key}) RETURN r ORDER BY r.id", key=ref)
+        Record.from_row(row)
+        for row in tx.all(
+            "SELECT * FROM records WHERE external_id = %(key)s ORDER BY id", {"key": ref}
+        )
     ]
     if not keyed:
+        if OTHER_KB.match(ref):
+            raise RecordError(
+                f"no record {ref} in your kb: {ref.partition(':')[0]}'s records are read with "
+                f"kb show {ref}, and written or linked to by nobody but them"
+            )
         raise RecordError(f"no record {ref}")
     visible = [r for r in keyed if scopes is None or r.scope in scopes]
     if len(visible) > 1:
@@ -391,19 +431,17 @@ def resolve(tx: ManagedTransaction, ref: str, scopes: list[str] | None = None) -
     return check_visible(visible[0] if visible else keyed[0], scopes)
 
 
-def exists(tx: ManagedTransaction, record_id: int) -> bool:
-    return tx.run("MATCH (r:Record {id: $id}) RETURN 1", id=record_id).single() is not None
+def exists(tx: Tx, record_id: int) -> bool:
+    return tx.one("SELECT 1 FROM records WHERE id = %(id)s", {"id": record_id}) is not None
 
 
-def unique_slug_taken(tx: ManagedTransaction, base: str) -> set[str]:
+def unique_slug_taken(tx: Tx, base: str) -> set[str]:
     """Every slug starting with *base*."""
-    rows = tx.run(
-        "MATCH (r:Record) WHERE r.slug STARTS WITH $base RETURN r.slug AS slug", base=base
-    )
+    rows = tx.all("SELECT slug FROM records WHERE starts_with(slug, %(base)s)", {"base": base})
     return {row["slug"] for row in rows}
 
 
-def unique_slug(tx: ManagedTransaction, base: str) -> str:
+def unique_slug(tx: Tx, base: str) -> str:
     """*base*, or ``base_2``, ``base_3``, ... the first one no record carries."""
     taken = unique_slug_taken(tx, base)
     if base not in taken:
@@ -414,77 +452,152 @@ def unique_slug(tx: ManagedTransaction, base: str) -> str:
     return f"{base}_{n}"
 
 
-def events_of(tx: ManagedTransaction, record_id: int, limit: int | None = None) -> list[Event]:
-    """Events newest first."""
-    query = "MATCH (e:Event)-[:ON]->(:Record {id: $id}) RETURN e ORDER BY e.at DESC, e.seq DESC"
-    if limit is not None:
-        query += " LIMIT $limit"
-    return [Event.from_node(row["e"]) for row in tx.run(query, id=record_id, limit=limit)]
+def events_of(tx: Tx, record_id: int, limit: int | None = None) -> list[Event]:
+    """Events newest first; of two written at the same instant, the later one first."""
+    rows = tx.all(
+        "SELECT * FROM events WHERE record_id = %(id)s ORDER BY at DESC, id DESC LIMIT %(limit)s",
+        {"id": record_id, "limit": limit},
+    )
+    return [Event.from_row(row) for row in rows]
 
 
-def events_for(tx: ManagedTransaction, ids: list[int]) -> dict[int, list[Event]]:
+def events_for(tx: Tx, ids: list[int]) -> dict[int, list[Event]]:
     """Events of many records in one query, newest first per record."""
-    rows = tx.run(
-        "MATCH (e:Event)-[:ON]->(r:Record) WHERE r.id IN $ids "
-        "RETURN r.id AS id, e ORDER BY e.at DESC, e.seq DESC",
-        ids=ids,
+    rows = tx.all(
+        "SELECT * FROM events WHERE record_id = ANY(%(ids)s::int[]) ORDER BY at DESC, id DESC",
+        {"ids": ids},
     )
     out: dict[int, list[Event]] = {i: [] for i in ids}
     for row in rows:
-        out[row["id"]].append(Event.from_node(row["e"]))
+        out[row["record_id"]].append(Event.from_row(row))
     return out
 
 
-def links_of(tx: ManagedTransaction, record_id: int) -> list[Link]:
+def links_of(tx: Tx, record_id: int) -> list[Link]:
     """Vocabulary relationships touching the record, both directions, grouped by type."""
-    rows = tx.run(
-        f"MATCH (r:Record {{id: $id}})-[l:{REL_PATTERN}]-(x:Record) "
-        "RETURN type(l) AS type, startNode(l) = r AS outgoing, x ORDER BY type, x.id",
-        id=record_id,
+    rows = tx.all(
+        "SELECT l.type AS link_type, true AS outgoing, x.* FROM links l "
+        "JOIN records x ON x.id = l.b WHERE l.a = %(id)s "
+        "UNION ALL "
+        "SELECT l.type, false, x.* FROM links l JOIN records x ON x.id = l.a WHERE l.b = %(id)s "
+        "ORDER BY link_type, id",
+        {"id": record_id},
     )
     return [
-        Link(row["type"], "->" if row["outgoing"] else "<-", Record.from_node(row["x"]))
+        Link(row["link_type"], "->" if row["outgoing"] else "<-", Record.from_row(row))
         for row in rows
     ]
 
 
-def graph_of(tx: ManagedTransaction, record_id: int, depth: int) -> list[Link]:
+# Records within N hops: the shortest hop of each (a walk that dedupes (record, hop) pairs),
+# and the type and direction of a last edge on a shortest path, the lowest type first
+GRAPH = """
+WITH RECURSIVE edges AS (
+    SELECT a AS src, b AS dst, type, true AS outgoing FROM links
+    UNION ALL
+    SELECT b, a, type, false FROM links
+), walk (node, hop) AS (
+    SELECT %(id)s::int, 0
+    UNION
+    SELECT e.dst, w.hop + 1 FROM walk w JOIN edges e ON e.src = w.node WHERE w.hop < %(depth)s
+), dist AS (
+    SELECT node, min(hop) AS hop FROM walk GROUP BY node
+), best AS (
+    SELECT DISTINCT ON (d.node) d.node, d.hop, e.type AS link_type, e.outgoing
+    FROM dist d
+    JOIN edges e ON e.dst = d.node
+    JOIN dist p ON p.node = e.src AND p.hop = d.hop - 1
+    WHERE d.node <> %(id)s
+    ORDER BY d.node, e.type, e.outgoing DESC
+)
+SELECT b.hop, b.link_type, b.outgoing, x.* FROM best b JOIN records x ON x.id = b.node
+ORDER BY b.hop, b.link_type, x.id
+"""
+
+
+def graph_of(tx: Tx, record_id: int, depth: int) -> list[Link]:
     """Records within *depth* hops over the vocabulary, each once at its shortest hop."""
-    rows = tx.run(
-        f"MATCH p = (r:Record {{id: $id}})-[:{REL_PATTERN}*1..{int(depth)}]-(x:Record) "
-        "WHERE x.id <> $id WITH p, x, last(relationships(p)) AS l, nodes(p)[-2] AS prev "
-        "RETURN length(p) AS hop, type(l) AS type, startNode(l) = prev AS outgoing, x "
-        "ORDER BY hop, type, x.id",
-        id=record_id,
+    rows = tx.all(GRAPH, {"id": record_id, "depth": int(depth)})
+    return [
+        Link(row["link_type"], "->" if row["outgoing"] else "<-", Record.from_row(row), row["hop"])
+        for row in rows
+    ]
+
+
+def query_terms(text: str) -> list[str]:
+    """The search terms of *text*: its words lowered, repeats kept (a word typed twice counts
+    twice, as in Lucene)."""
+    return db.tokens(text)
+
+
+# BM25 per field, the field scores summed: Lucene's multi-field query (docs/adr/0013). The
+# statistics (records with the field, their average length, records holding the term) are
+# counted from what the reader may see: every record for the owner, none of the personal ones
+# for the team.
+RANKED = """
+WITH q AS (SELECT unnest(%(terms)s::text[]) AS term),
+fstat AS (
+    SELECT field, count(*)::float8 AS n, avg(dl)::float8 AS avgdl FROM field_lengths
+    WHERE field = ANY(%(fields)s::text[]) GROUP BY field
+),
+fdf AS (
+    SELECT field, term, count(*)::float8 AS df FROM postings
+    WHERE term = ANY(%(terms)s::text[]) AND field = ANY(%(fields)s::text[]) GROUP BY field, term
+),
+scored AS (
+    SELECT p.record_id, sum(
+        ln(1 + (s.n - d.df + 0.5) / (d.df + 0.5))
+        * p.tf / (p.tf + %(k1)s * (1 - %(b)s + %(b)s * p.dl / s.avgdl))
+    ) AS score
+    FROM q
+    JOIN postings p ON p.term = q.term
+    JOIN fdf d ON d.field = p.field AND d.term = p.term
+    JOIN fstat s ON s.field = p.field
+    GROUP BY p.record_id
+), top AS (
+    -- the best of the candidates the filter keeps, before a whole record row is read
+    SELECT sc.record_id, sc.score FROM scored sc JOIN records r ON r.id = sc.record_id
+    WHERE {where}
+    ORDER BY sc.score DESC, sc.record_id
+    LIMIT %(limit)s
+)
+SELECT r.*, top.score FROM top JOIN records r ON r.id = top.record_id
+ORDER BY top.score DESC, r.id
+"""
+# a query of common words touches tens of thousands of postings: aggregated in memory
+SEARCH_WORK_MEM = "32MB"
+
+
+def ranked(
+    tx: Tx,
+    text: str,
+    *,
+    where: str,
+    params: dict[str, Any],
+    limit: int,
+    fields: tuple[str, ...] = SEARCH_FIELDS,
+) -> list[tuple[Record, float]]:
+    """Records matching the words of *text*, best first, filtered by *where* (on ``r``)."""
+    terms = query_terms(text)
+    if not terms:
+        return []
+    tx.exec(sql.SQL("SET LOCAL work_mem = {}").format(sql.Literal(SEARCH_WORK_MEM)))
+    rows = tx.all(
+        sql.SQL(RANKED).format(where=sql.SQL(where)),
+        {
+            **params,
+            "terms": terms,
+            "fields": list(fields),
+            "k1": BM25_K1,
+            "b": BM25_B,
+            "limit": limit,
+        },
     )
-    seen: set[int] = set()
-    out: list[Link] = []
-    for row in rows:
-        other = Record.from_node(row["x"])
-        if other.id in seen:
-            continue
-        seen.add(other.id)
-        out.append(Link(row["type"], "->" if row["outgoing"] else "<-", other, row["hop"]))
-    return out
-
-
-def lucene_escape(text: str) -> str:
-    """*text* as plain words for the Lucene query parser: special characters escaped, the
-    operator words lowered (the analyzer lowers every term anyway)."""
-    escaped = LUCENE_SPECIAL.sub(r"\\\1", text)
-    return LUCENE_OPERATORS.sub(lambda m: m.group(1).lower(), escaped)
-
-
-def is_parse_error(exc: Neo4jError) -> bool:
-    """A query Lucene's parser rejected: queryNodes fails with ProcedureCallFailed and the
-    parser's exception in the message (an unbalanced quote, a ``/``, a leading ``*``)."""
-    return exc.code == "Neo.ClientError.Procedure.ProcedureCallFailed" and (
-        "queryparser" in (exc.message or "") or "ParseException" in (exc.message or "")
-    )
+    return [(Record.from_row(row), float(row["score"])) for row in rows]
 
 
 def search(
-    tx: ManagedTransaction,
+    tx: Tx,
     query: str,
     *,
     scopes: list[str] | None,
@@ -492,24 +605,19 @@ def search(
     include_archived: bool,
     limit: int,
 ) -> list[tuple[Record, float]]:
-    """Full-text query, raw Lucene syntax, over title, summary, body and brief (``record_text``)."""
-    rows = tx.run(
-        f"CALL db.index.fulltext.queryNodes('{FULLTEXT_INDEX}', $q) YIELD node, score "
-        "WHERE ($scopes IS NULL OR node.scope IN $scopes) "
-        "AND ($kind IS NULL OR node.kind = $kind) "
-        "AND ($all OR node.archived_at IS NULL) "
-        "RETURN node, score LIMIT $limit",
-        q=query,
-        scopes=scopes,
-        kind=kind,
-        all=include_archived,
+    """The words of *query* over title, summary, body and brief, BM25-ranked."""
+    return ranked(
+        tx,
+        query,
+        where=IN_VIEW + " AND (%(kind)s::text IS NULL OR r.kind = %(kind)s) "
+        "AND (%(all)s OR r.archived_at IS NULL)",
+        params={"scopes": scopes, "kind": kind, "all": include_archived},
         limit=limit,
     )
-    return [(Record.from_node(row["node"]), row["score"]) for row in rows]
 
 
 def tagged(
-    tx: ManagedTransaction,
+    tx: Tx,
     scopes: list[str] | None,
     kinds: tuple[str, ...],
     tags: list[str],
@@ -518,39 +626,38 @@ def tagged(
 ) -> list[Record]:
     """Non-archived records of *kinds* in the view carrying any of *tags* (and not done, with
     *open_only*), by id."""
-    rows = tx.run(
-        "MATCH (r:Record) WHERE r.kind IN $kinds AND r.archived_at IS NULL "
-        "AND any(t IN coalesce(r.tags, []) WHERE t IN $tags) "
-        "AND ($scopes IS NULL OR r.scope IN $scopes) AND (NOT $open OR r.done_at IS NULL) "
-        "RETURN r ORDER BY r.id",
-        kinds=list(kinds),
-        tags=tags,
-        scopes=scopes,
-        open=open_only,
+    rows = tx.all(
+        viewed(
+            "SELECT * FROM records r WHERE r.kind = ANY(%(kinds)s::text[]) "
+            "AND r.archived_at IS NULL AND r.tags && %(tags)s::text[] AND {view} "
+            "AND (NOT %(open)s OR r.done_at IS NULL) ORDER BY r.id"
+        ),
+        {"kinds": list(kinds), "tags": tags, "scopes": scopes, "open": open_only},
     )
-    return [Record.from_node(row["r"]) for row in rows]
+    return [Record.from_row(row) for row in rows]
 
 
-def tag_counts(tx: ManagedTransaction, scopes: list[str] | None) -> dict[str, int]:
+def tag_counts(tx: Tx, scopes: list[str] | None) -> dict[str, int]:
     """``{tag: records carrying it}`` over the non-archived records in the view, sessions left
     out (their tags came with the journal migration)."""
-    rows = tx.run(
-        "MATCH (r:Record) WHERE r.kind <> 'session' AND r.archived_at IS NULL "
-        "AND ($scopes IS NULL OR r.scope IN $scopes) "
-        "UNWIND coalesce(r.tags, []) AS tag RETURN tag, count(*) AS n",
-        scopes=scopes,
+    rows = tx.all(
+        viewed(
+            "SELECT tag, count(*) AS n FROM records r, unnest(r.tags) AS tag "
+            "WHERE r.kind <> 'session' AND r.archived_at IS NULL AND {view} GROUP BY tag"
+        ),
+        {"scopes": scopes},
     )
     return {row["tag"]: row["n"] for row in rows}
 
 
-def blockers(tx: ManagedTransaction, ids: list[int]) -> dict[int, list[int]]:
+def blockers(tx: Tx, ids: list[int]) -> dict[int, list[int]]:
     """``{record id: [ids of the open tasks that BLOCK it]}`` for the records of *ids* that
     have any; a done or archived task blocks nothing."""
-    rows = tx.run(
-        "MATCH (b:Record:Task)-[:BLOCKS]->(t:Record) WHERE t.id IN $ids "
-        "AND b.done_at IS NULL AND b.archived_at IS NULL "
-        "RETURN t.id AS id, b.id AS blocker ORDER BY id, blocker",
-        ids=ids,
+    rows = tx.all(
+        "SELECT l.b AS id, l.a AS blocker FROM links l JOIN records b ON b.id = l.a "
+        "WHERE l.type = 'BLOCKS' AND l.b = ANY(%(ids)s::int[]) AND b.kind = 'task' "
+        "AND b.done_at IS NULL AND b.archived_at IS NULL ORDER BY id, blocker",
+        {"ids": ids},
     )
     out: dict[int, list[int]] = {}
     for row in rows:
@@ -558,61 +665,61 @@ def blockers(tx: ManagedTransaction, ids: list[int]) -> dict[int, list[int]]:
     return out
 
 
-def open_tasks(tx: ManagedTransaction, scopes: list[str] | None) -> list[Record]:
+def open_tasks(tx: Tx, scopes: list[str] | None) -> list[Record]:
     """Tasks neither done nor archived, in the scopes (None = every scope)."""
-    rows = tx.run(
-        "MATCH (t:Record:Task) WHERE t.done_at IS NULL AND t.archived_at IS NULL "
-        "AND ($scopes IS NULL OR t.scope IN $scopes) RETURN t ORDER BY t.id",
-        scopes=scopes,
+    rows = tx.all(
+        viewed(
+            "SELECT * FROM records r WHERE r.kind = 'task' AND r.done_at IS NULL "
+            "AND r.archived_at IS NULL AND {view} ORDER BY r.id"
+        ),
+        {"scopes": scopes},
     )
-    return [Record.from_node(row["t"]) for row in rows]
+    return [Record.from_row(row) for row in rows]
 
 
-def pinned(tx: ManagedTransaction, scopes: list[str] | None, kinds: list[str]) -> list[Record]:
+def pinned(tx: Tx, scopes: list[str] | None, kinds: list[str]) -> list[Record]:
     """Pinned, non-archived records of the kinds and scopes: critical first, then by id."""
-    rows = tx.run(
-        "MATCH (r:Record) WHERE r.pinned AND r.kind IN $kinds AND r.archived_at IS NULL "
-        "AND ($scopes IS NULL OR r.scope IN $scopes) "
-        "RETURN r ORDER BY CASE r.pin_level WHEN 'critical' THEN 0 ELSE 1 END, r.id",
-        scopes=scopes,
-        kinds=kinds,
+    rows = tx.all(
+        viewed(
+            "SELECT * FROM records r WHERE r.pinned AND r.kind = ANY(%(kinds)s::text[]) "
+            "AND r.archived_at IS NULL AND {view} "
+            "ORDER BY CASE r.pin_level WHEN 'critical' THEN 0 ELSE 1 END, r.id"
+        ),
+        {"scopes": scopes, "kinds": kinds},
     )
-    return [Record.from_node(row["r"]) for row in rows]
+    return [Record.from_row(row) for row in rows]
 
 
-def recent(
-    tx: ManagedTransaction, scopes: list[str] | None, kinds: list[str], limit: int
-) -> list[Record]:
+def recent(tx: Tx, scopes: list[str] | None, kinds: list[str], limit: int) -> list[Record]:
     """Non-pinned, non-archived records of the kinds and scopes, most recently updated first."""
-    rows = tx.run(
-        "MATCH (r:Record) WHERE NOT r.pinned AND r.kind IN $kinds AND r.archived_at IS NULL "
-        "AND ($scopes IS NULL OR r.scope IN $scopes) "
-        "RETURN r ORDER BY r.updated_at DESC, r.id DESC LIMIT $limit",
-        scopes=scopes,
-        kinds=kinds,
-        limit=max(limit, 0),
+    rows = tx.all(
+        viewed(
+            "SELECT * FROM records r WHERE NOT r.pinned AND r.kind = ANY(%(kinds)s::text[]) "
+            "AND r.archived_at IS NULL AND {view} "
+            "ORDER BY r.updated_at DESC, r.id DESC LIMIT %(limit)s"
+        ),
+        {"scopes": scopes, "kinds": kinds, "limit": max(limit, 0)},
     )
-    return [Record.from_node(row["r"]) for row in rows]
+    return [Record.from_row(row) for row in rows]
 
 
-def count_records(tx: ManagedTransaction) -> int:
-    return tx.run("MATCH (r:Record) RETURN count(r) AS n").single(strict=True)["n"]
+def count_records(tx: Tx) -> int:
+    return int(tx.value("SELECT count(*) FROM records"))
 
 
-def get_meta(tx: ManagedTransaction, name: str) -> dict[str, Any] | None:
-    row = tx.run("MATCH (m:Meta {name: $name}) RETURN m", name=name).single()
-    return {k: to_py(v) for k, v in row["m"].items()} if row else None
+def get_meta(tx: Tx, name: str) -> dict[str, Any] | None:
+    return db.get_meta(tx, name)
 
 
-def set_meta(tx: ManagedTransaction, name: str, **props: Any) -> None:
-    tx.run("MERGE (m:Meta {name: $name}) SET m += $props", name=name, props=props)
+def set_meta(tx: Tx, name: str, **props: Any) -> None:
+    db.set_meta(tx, name, **props)
 
 
 # --- write ------------------------------------------------------------------------------
 
 
 def add_event(
-    tx: ManagedTransaction,
+    tx: Tx,
     record_id: int,
     kind: str,
     at: dt.datetime,
@@ -621,24 +728,25 @@ def add_event(
     payload: dict[str, Any] | None = None,
     session: str | None = None,
 ) -> None:
-    """``(:Event)-[:ON]->(record)``; *payload* is stored as a JSON string."""
+    """An event on the record; *payload* is stored as a JSON string."""
     if kind not in EVENT_KINDS:
         raise RecordError(f"unknown event kind {kind!r}")
-    tx.run(
-        "MATCH (r:Record {id: $id}) CREATE (e:Event {kind: $kind, at: $at, seq: $seq, note: $note, "
-        "payload: $payload, session: $session})-[:ON]->(r)",
-        id=record_id,
-        kind=kind,
-        at=at,
-        seq=next(_SEQ),
-        note=note,
-        payload=json.dumps(payload, sort_keys=True, default=str) if payload else None,
-        session=session,
+    tx.exec(
+        "INSERT INTO events (record_id, kind, at, note, payload, session) "
+        "VALUES (%(id)s, %(kind)s, %(at)s, %(note)s, %(payload)s, %(session)s)",
+        {
+            "id": record_id,
+            "kind": kind,
+            "at": at,
+            "note": note,
+            "payload": json.dumps(payload, sort_keys=True, default=str) if payload else None,
+            "session": session,
+        },
     )
 
 
 def add_skip(
-    tx: ManagedTransaction,
+    tx: Tx,
     record_id: int,
     end: dt.date,
     at: dt.datetime,
@@ -646,42 +754,52 @@ def add_skip(
     threshold: int,
     session: str | None,
 ) -> bool:
-    """One ``skip`` per (record, window end): MERGE on the window key, so two sessions
-    evaluating the same window cannot double-count; ``skips`` grows only on creation."""
-    row = tx.run(
-        "MATCH (r:Record {id: $id}) "
-        "MERGE (e:Event {kind: 'skip', window: $window})-[:ON]->(r) "
-        "ON CREATE SET e.at = $at, e.seq = $seq, e.payload = $payload, e.session = $session, "
-        "e.fresh = true "
-        "WITH r, e, coalesce(e.fresh, false) AS fresh REMOVE e.fresh "
-        "WITH r, fresh WHERE fresh "
-        "SET r.skips = coalesce(r.skips, 0) + 1, r.updated_at = $at "
-        "WITH r, fresh SET r.backlog = r.skips >= $threshold "
-        "RETURN fresh",
-        id=record_id,
-        window=end.isoformat(),
-        at=at,
-        seq=next(_SEQ),
-        payload=json.dumps({"window": end.isoformat()}),
-        session=session,
-        threshold=threshold,
-    ).single()
-    return row is not None and bool(row["fresh"])
-
-
-def touch(tx: ManagedTransaction, record_id: int, at: dt.datetime, **props: Any) -> Record:
-    """Set *props* (None removes the property) and ``updated_at``; return the record."""
-    tx.run(
-        "MATCH (r:Record {id: $id}) SET r += $props, r.updated_at = $at",
-        id=record_id,
-        props=props,
-        at=at,
+    """One ``skip`` per (record, window end): a unique index on the window key, so two
+    sessions evaluating the same window cannot double-count; ``skips`` grows only on creation."""
+    row = tx.one(
+        "WITH fresh AS ("
+        "  INSERT INTO events (record_id, kind, at, payload, session, skip_window) "
+        "  VALUES (%(id)s, 'skip', %(at)s, %(payload)s, %(session)s, %(window)s) "
+        "  ON CONFLICT (record_id, skip_window) WHERE kind = 'skip' DO NOTHING RETURNING 1"
+        ") "
+        "UPDATE records SET skips = skips + 1, updated_at = %(at)s, "
+        "backlog = skips + 1 >= %(threshold)s "
+        "WHERE id = %(id)s AND EXISTS (SELECT 1 FROM fresh) RETURNING id",
+        {
+            "id": record_id,
+            "window": end.isoformat(),
+            "at": at,
+            "payload": json.dumps({"window": end.isoformat()}),
+            "session": session,
+            "threshold": threshold,
+        },
     )
+    return row is not None
+
+
+def update(tx: Tx, record_id: int, props: dict[str, Any]) -> int:
+    """Set the columns *props* (None clears one, or writes the default of a column that holds
+    no NULL) on the record; the rows touched."""
+    values = columns(props)
+    if not values:
+        return 0
+    assignments = sql.SQL(", ").join(
+        sql.SQL("{} = {}").format(sql.Identifier(k), sql.Placeholder(f"v_{k}")) for k in values
+    )
+    return tx.exec(
+        sql.SQL("UPDATE records SET {} WHERE id = %(id)s").format(assignments),
+        {"id": record_id, **{f"v_{k}": v for k, v in values.items()}},
+    )
+
+
+def touch(tx: Tx, record_id: int, at: dt.datetime, **props: Any) -> Record:
+    """Set *props* (None clears one) and ``updated_at``; return the record."""
+    update(tx, record_id, {**props, "updated_at": at})
     return get(tx, record_id)
 
 
 def create(
-    tx: ManagedTransaction,
+    tx: Tx,
     *,
     kind: str,
     scope: str,
@@ -770,13 +888,25 @@ def create(
         props.setdefault("days", default_days(scope))
         if props["sched"] == "age" and props.get("anchor") is None:
             raise RecordError("an age task needs an anchor date")
-    tx.run(f"CREATE (r:Record:{LABELS[kind]}) SET r = $props", props=props)
+    insert(tx, props)
     add_event(tx, rid, "created", created, note=note, payload=payload, session=session)
     return get(tx, rid)
 
 
+def insert(tx: Tx, props: dict[str, Any]) -> None:
+    """A new row of ``records`` from *props*; the trigger indexes its text."""
+    values = columns(props)
+    tx.exec(
+        sql.SQL("INSERT INTO records ({}) VALUES ({})").format(
+            db.identifiers(list(values)),
+            sql.SQL(", ").join(sql.Placeholder(f"v_{k}") for k in values),
+        ),
+        {f"v_{k}": v for k, v in values.items()},
+    )
+
+
 def link(
-    tx: ManagedTransaction,
+    tx: Tx,
     a: Record,
     rel: str,
     b: Record,
@@ -790,19 +920,17 @@ def link(
     rel = check_rel_type(rel)
     if a.id == b.id:
         raise RecordError("a record cannot link to itself")
-    present = tx.run(
-        f"MATCH (:Record {{id: $a}})-[l:{rel}]->(:Record {{id: $b}}) RETURN 1", a=a.id, b=b.id
-    ).single()
+    present = tx.one(
+        "SELECT 1 FROM links WHERE a = %(a)s AND type = %(t)s AND b = %(b)s",
+        {"a": a.id, "t": rel, "b": b.id},
+    )
     if present is not None:
         return False, []
     displaced = displace_opened_in(tx, a.id, b.id) if rel == "OPENED_IN" else []
-    tx.run(
-        f"MATCH (a:Record {{id: $a}}), (b:Record {{id: $b}}) "
-        f"CREATE (a)-[:{rel} {{created_at: $at, origin: $origin}}]->(b)",
-        a=a.id,
-        b=b.id,
-        at=at,
-        origin=origin,
+    tx.exec(
+        "INSERT INTO links (a, type, b, created_at, origin) "
+        "VALUES (%(a)s, %(t)s, %(b)s, %(at)s, %(origin)s)",
+        {"a": a.id, "t": rel, "b": b.id, "at": at, "origin": origin},
     )
     return True, displaced
 
@@ -814,7 +942,7 @@ def link_note(rel: str, a: int, b: int, owner_end: str) -> str:
 
 
 def reconcile_edges(
-    tx: ManagedTransaction,
+    tx: Tx,
     *,
     origin: str,
     owner_end: dict[str, str],
@@ -829,29 +957,25 @@ def reconcile_edges(
     the result. An edge to a record gone from the result stays (the sync cannot tell why it
     went), and an edge drawn by hand is never touched. *owner_end* names, per type, the end
     that owns the edge (``a`` or ``b``); returns ``(owner, +note | -note)`` per change."""
-    types = "|".join(sorted(owner_end))
-    rows = tx.run(
-        f"MATCH (a:Record)-[l:{types} {{origin: $origin}}]->(b:Record) "
-        "WHERE a.id IN $ids OR b.id IN $ids "
-        "RETURN type(l) AS type, a.id AS a, b.id AS b",
-        origin=origin,
-        ids=sorted(in_result),
+    rows = tx.all(
+        "SELECT type, a, b FROM links WHERE type = ANY(%(types)s::text[]) "
+        "AND origin = %(origin)s AND (a = ANY(%(ids)s::int[]) OR b = ANY(%(ids)s::int[])) "
+        "ORDER BY type, a, b",
+        {"types": sorted(owner_end), "origin": origin, "ids": sorted(in_result)},
     )
     notes: list[tuple[int, str]] = []
     present: set[tuple[str, int, int]] = set()
-    for row in list(rows):
+    for row in rows:
         edge = (row["type"], row["a"], row["b"])
         present.add(edge)
         a_owns = owner_end[row["type"]] == "a"
         owner, other = (row["a"], row["b"]) if a_owns else (row["b"], row["a"])
         if edge in wanted or (row["type"], owner) not in owned or other not in in_result:
             continue
-        tx.run(
-            f"MATCH (:Record {{id: $a}})-[l:{row['type']} {{origin: $origin}}]->"
-            "(:Record {id: $b}) DELETE l",
-            a=row["a"],
-            b=row["b"],
-            origin=origin,
+        tx.exec(
+            "DELETE FROM links WHERE a = %(a)s AND type = %(t)s AND b = %(b)s "
+            "AND origin = %(origin)s",
+            {"a": row["a"], "t": row["type"], "b": row["b"], "origin": origin},
         )
         notes.append((owner, "-" + link_note(*edge, owner_end[row["type"]])))
     for edge in sorted(wanted - present):
@@ -863,45 +987,45 @@ def reconcile_edges(
     return notes
 
 
-def unlink(tx: ManagedTransaction, a: Record, rel: str, b: Record) -> int:
+def unlink(tx: Tx, a: Record, rel: str, b: Record) -> int:
     """Delete ``(a)-[:REL]->(b)``; the number of relationships removed."""
     rel = check_rel_type(rel)
-    summary = tx.run(
-        f"MATCH (a:Record {{id: $a}})-[l:{rel}]->(b:Record {{id: $b}}) DELETE l", a=a.id, b=b.id
-    ).consume()
-    return summary.counters.relationships_deleted
+    return tx.exec(
+        "DELETE FROM links WHERE a = %(a)s AND type = %(t)s AND b = %(b)s",
+        {"a": a.id, "t": rel, "b": b.id},
+    )
 
 
-def move_edges_and_events(tx: ManagedTransaction, src: Record, dst: Record) -> int:
+def move_edges_and_events(tx: Tx, src: Record, dst: Record) -> int:
     """Re-point *src*'s events (its ``created`` stays) and vocabulary edges onto *dst*.
 
-    Edges between the two records are dropped, not moved.
+    Edges between the two records are dropped, not moved. A skip of a window *dst* has a skip
+    of already stays on *src*: one skip per window.
     """
-    tx.run(
-        "MATCH (e:Event)-[on:ON]->(s:Record {id: $s}) WHERE e.kind <> 'created' "
-        "MATCH (d:Record {id: $d}) DELETE on CREATE (e)-[:ON]->(d)",
-        s=src.id,
-        d=dst.id,
+    tx.exec(
+        "UPDATE events e SET record_id = %(d)s WHERE e.record_id = %(s)s AND e.kind <> 'created' "
+        "AND NOT (e.kind = 'skip' AND EXISTS (SELECT 1 FROM events o WHERE o.record_id = %(d)s "
+        "AND o.kind = 'skip' AND o.skip_window = e.skip_window))",
+        {"s": src.id, "d": dst.id},
     )
-    rows = tx.run(
-        f"MATCH (s:Record {{id: $s}})-[l:{REL_PATTERN}]-(x:Record) "
-        "RETURN type(l) AS type, startNode(l) = s AS outgoing, x.id AS other, "
-        "properties(l) AS props",
-        s=src.id,
+    rows = tx.all(
+        "SELECT type, a, b, created_at, origin FROM links WHERE a = %(s)s OR b = %(s)s "
+        "ORDER BY type, a, b",
+        {"s": src.id},
     )
     moved = 0
-    for row in list(rows):
-        if row["other"] != dst.id:
-            pattern = "(d)-[m:%s]->(x)" if row["outgoing"] else "(x)-[m:%s]->(d)"
-            tx.run(
-                f"MATCH (d:Record {{id: $d}}), (x:Record {{id: $x}}) "
-                f"MERGE {pattern % row['type']} ON CREATE SET m = $props",
-                d=dst.id,
-                x=row["other"],
-                props=row["props"],
-            )
-            moved += 1
-    tx.run(f"MATCH (s:Record {{id: $s}})-[l:{REL_PATTERN}]-() DELETE l", s=src.id)
+    for row in rows:
+        a = dst.id if row["a"] == src.id else row["a"]
+        b = dst.id if row["b"] == src.id else row["b"]
+        if dst.id in (row["a"], row["b"]):
+            continue
+        tx.exec(
+            "INSERT INTO links (a, type, b, created_at, origin) "
+            "VALUES (%(a)s, %(t)s, %(b)s, %(at)s, %(origin)s) ON CONFLICT DO NOTHING",
+            {"a": a, "t": row["type"], "b": b, "at": row["created_at"], "origin": row["origin"]},
+        )
+        moved += 1
+    tx.exec("DELETE FROM links WHERE a = %(s)s OR b = %(s)s", {"s": src.id})
     return moved
 
 
@@ -944,7 +1068,7 @@ def _unsettled_window(
 
 
 def settle_window(
-    tx: ManagedTransaction,
+    tx: Tx,
     task: Record,
     *,
     events: list[Event],
@@ -968,7 +1092,7 @@ def settle_window(
 
 
 def assess(
-    tx: ManagedTransaction,
+    tx: Tx,
     tasks: list[Record],
     *,
     today: dt.date,
@@ -1036,7 +1160,7 @@ def _window_done_state(
 
 
 def mark_done(
-    tx: ManagedTransaction,
+    tx: Tx,
     task: Record,
     *,
     comment: str | None,
@@ -1076,7 +1200,7 @@ def mark_done(
 
 
 def skip_window(
-    tx: ManagedTransaction,
+    tx: Tx,
     task: Record,
     *,
     today: dt.date,
@@ -1108,7 +1232,7 @@ def skip_window(
 
 
 def snooze(
-    tx: ManagedTransaction,
+    tx: Tx,
     task: Record,
     until: dt.date,
     *,
@@ -1127,54 +1251,51 @@ def snooze(
     return touch(tx, task.id, at, snoozed_until=until, skips=0, backlog=False)
 
 
-def counter_value(tx: ManagedTransaction) -> int:
-    row = tx.run("MATCH (c:Counter {name: $n}) RETURN c.value AS v", n=COUNTER_NAME).single()
-    if row is None:
-        raise RecordError("Counter missing; run kb-setup")
-    return row["v"]
+def counter_value(tx: Tx) -> int:
+    value = db.counter_value(tx)
+    if value is None:
+        raise RecordError("the record counter is missing; run kb-setup")
+    return value
 
 
-def max_record_id(tx: ManagedTransaction) -> int:
-    row = tx.run("MATCH (r:Record) RETURN coalesce(max(r.id), 0) AS m").single(strict=True)
-    return row["m"]
+def max_record_id(tx: Tx) -> int:
+    return int(tx.value("SELECT coalesce(max(id), 0) FROM records"))
 
 
-def mark_synced(tx: ManagedTransaction, record_id: int, at: dt.datetime) -> None:
+def mark_synced(tx: Tx, record_id: int, at: dt.datetime) -> None:
     """``synced_at`` only: an unchanged row must not move ``updated_at``."""
-    tx.run("MATCH (r:Record {id: $id}) SET r.synced_at = $at", id=record_id, at=at)
+    update(tx, record_id, {"synced_at": at})
 
 
-def set_counter(tx: ManagedTransaction, value: int) -> None:
-    tx.run("MATCH (c:Counter {name: $n}) SET c.value = $v", n=COUNTER_NAME, v=value)
+def set_counter(tx: Tx, value: int) -> None:
+    tx.exec("UPDATE counters SET value = %(v)s WHERE name = %(n)s", {"n": COUNTER_NAME, "v": value})
 
 
-def raise_counter(tx: ManagedTransaction, value: int) -> None:
-    tx.run(
-        "MATCH (c:Counter {name: $n}) "
-        "SET c.value = CASE WHEN c.value < $v THEN $v ELSE c.value END",
-        n=COUNTER_NAME,
-        v=value,
+def raise_counter(tx: Tx, value: int) -> None:
+    tx.exec(
+        "UPDATE counters SET value = greatest(value, %(v)s) WHERE name = %(n)s",
+        {"n": COUNTER_NAME, "v": value},
     )
 
 
 # --- sessions ---------------------------------------------------------------------------
 
 
-def session_by_id(
-    tx: ManagedTransaction, session_id: str, scopes: list[str] | None = None
-) -> Record | None:
+def session_by_id(tx: Tx, session_id: str, scopes: list[str] | None = None) -> Record | None:
     """The Session record carrying Claude's *session_id*; None when there is none.
 
     *scopes* applies the view rule of ADR 0003 (None = every scope): named by ``--id``, a
     session outside the view is refused without printing its title, like every other REF.
     """
-    row = tx.run("MATCH (s:Record:Session {session_id: $sid}) RETURN s", sid=session_id).single()
+    row = tx.one(
+        "SELECT * FROM records WHERE kind = 'session' AND session_id = %(sid)s", {"sid": session_id}
+    )
     if row is None:
         return None
-    return check_visible(Record.from_node(row["s"]), scopes)
+    return check_visible(Record.from_row(row), scopes)
 
 
-def next_session_slug(tx: ManagedTransaction, day: dt.date) -> str:
+def next_session_slug(tx: Tx, day: dt.date) -> str:
     """``<day>-<n>``: the lowest n no record of that date carries.
 
     Counted across every scope, not per scope: slugs are unique store-wide, so the first
@@ -1189,7 +1310,7 @@ def next_session_slug(tx: ManagedTransaction, day: dt.date) -> str:
 
 
 def current_session(
-    tx: ManagedTransaction, scopes: list[str] | None, *, at: dt.datetime, env_id: str | None
+    tx: Tx, scopes: list[str] | None, *, at: dt.datetime, env_id: str | None
 ) -> Record | None:
     """The session a write belongs to.
 
@@ -1216,17 +1337,18 @@ def current_session(
         own = session_by_id(tx, agent_id)
         if own is not None:
             return own
-    row = tx.run(
-        "MATCH (s:Record:Session) WHERE s.closed_at IS NULL AND s.opened_at >= $since "
-        "AND s.archived_at IS NULL AND ($scopes IS NULL OR s.scope IN $scopes) "
-        "RETURN s ORDER BY s.opened_at DESC, s.id DESC LIMIT 1",
-        since=at - SESSION_WINDOW,
-        scopes=scopes,
-    ).single()
-    return Record.from_node(row["s"]) if row else None
+    row = tx.one(
+        viewed(
+            "SELECT * FROM records r WHERE r.kind = 'session' AND r.closed_at IS NULL "
+            "AND r.opened_at >= %(since)s AND r.archived_at IS NULL AND {view} "
+            "ORDER BY r.opened_at DESC, r.id DESC LIMIT 1"
+        ),
+        {"since": at - SESSION_WINDOW, "scopes": scopes},
+    )
+    return Record.from_row(row) if row else None
 
 
-def displace_opened_in(tx: ManagedTransaction, record_id: int, session_id: int) -> list[int]:
+def displace_opened_in(tx: Tx, record_id: int, session_id: int) -> list[int]:
     """Drop the record's ``OPENED_IN`` edges to any OTHER session; the ids dropped.
 
     A record is created once, in one session, so OPENED_IN is single-valued on write: writing
@@ -1237,61 +1359,52 @@ def displace_opened_in(tx: ManagedTransaction, record_id: int, session_id: int) 
     A merge is the one place two survive: ``move_edges_and_events`` carries the absorbed
     record's OPENED_IN onto the survivor, which genuinely then holds two histories.
     """
-    rows = tx.run(
-        "MATCH (r:Record {id: $r})-[l:OPENED_IN]->(s:Record:Session) WHERE s.id <> $s "
-        "WITH l, s.id AS sid DELETE l RETURN sid",
-        r=record_id,
-        s=session_id,
+    rows = tx.all(
+        "DELETE FROM links l USING records s WHERE l.a = %(r)s AND l.type = 'OPENED_IN' "
+        "AND s.id = l.b AND s.kind = 'session' AND l.b <> %(s)s RETURNING l.b AS sid",
+        {"r": record_id, "s": session_id},
     )
-    return [row["sid"] for row in rows]
+    return sorted(row["sid"] for row in rows)
 
 
-def attach(
-    tx: ManagedTransaction, session: Record, record_id: int, rel: str, at: dt.datetime
-) -> bool:
+def attach(tx: Tx, session: Record, record_id: int, rel: str, at: dt.datetime) -> bool:
     """``(record)-[:OPENED_IN]->(session)`` or ``(session)-[:TOUCHED]->(record)``, MERGEd:
     one edge per pair, and OPENED_IN single-valued (see displace_opened_in). False when
     nothing was created (present already, or the session itself)."""
     if record_id == session.id:
         return False
-    pattern = {
-        "OPENED_IN": "(r)-[l:OPENED_IN]->(s)",
-        "TOUCHED": "(s)-[l:TOUCHED]->(r)",
-    }[rel]
+    a, b = {"OPENED_IN": (record_id, session.id), "TOUCHED": (session.id, record_id)}[rel]
     if rel == "OPENED_IN":
         displace_opened_in(tx, record_id, session.id)
-    summary = tx.run(
-        f"MATCH (s:Record:Session {{id: $s}}), (r:Record {{id: $r}}) "
-        f"MERGE {pattern} ON CREATE SET l.created_at = $at",
-        s=session.id,
-        r=record_id,
-        at=at,
-    ).consume()
-    return summary.counters.relationships_created > 0
-
-
-def sessions(
-    tx: ManagedTransaction, scopes: list[str] | None, *, limit: int, open_only: bool
-) -> list[Record]:
-    """Sessions in the view, archived ones left out, newest opened first."""
-    rows = tx.run(
-        "MATCH (s:Record:Session) WHERE ($scopes IS NULL OR s.scope IN $scopes) "
-        "AND s.archived_at IS NULL AND (NOT $open OR s.closed_at IS NULL) "
-        "RETURN s ORDER BY s.opened_at DESC, s.id DESC LIMIT $limit",
-        scopes=scopes,
-        open=open_only,
-        limit=max(limit, 0),
+    created = tx.exec(
+        "INSERT INTO links (a, type, b, created_at) SELECT %(a)s, %(t)s, %(b)s, %(at)s "
+        "WHERE EXISTS (SELECT 1 FROM records WHERE id = %(r)s) ON CONFLICT DO NOTHING",
+        {"a": a, "t": rel, "b": b, "at": at, "r": record_id},
     )
-    return [Record.from_node(row["s"]) for row in rows]
+    return created > 0
 
 
-def session_link_counts(tx: ManagedTransaction, ids: list[int]) -> dict[int, tuple[int, int]]:
+def sessions(tx: Tx, scopes: list[str] | None, *, limit: int, open_only: bool) -> list[Record]:
+    """Sessions in the view, archived ones left out, newest opened first."""
+    rows = tx.all(
+        viewed(
+            "SELECT * FROM records r WHERE r.kind = 'session' AND {view} "
+            "AND r.archived_at IS NULL AND (NOT %(open)s OR r.closed_at IS NULL) "
+            "ORDER BY r.opened_at DESC, r.id DESC LIMIT %(limit)s"
+        ),
+        {"scopes": scopes, "open": open_only, "limit": max(limit, 0)},
+    )
+    return [Record.from_row(row) for row in rows]
+
+
+def session_link_counts(tx: Tx, ids: list[int]) -> dict[int, tuple[int, int]]:
     """``{session id: (records opened in it, records it touched)}``."""
-    rows = tx.run(
-        "MATCH (s:Record:Session) WHERE s.id IN $ids "
-        "OPTIONAL MATCH (s)<-[o:OPENED_IN]-() WITH s, count(o) AS opened "
-        "OPTIONAL MATCH (s)-[t:TOUCHED]->() RETURN s.id AS id, opened, count(t) AS touched",
-        ids=ids,
+    rows = tx.all(
+        "SELECT s.id, "
+        "(SELECT count(*) FROM links o WHERE o.b = s.id AND o.type = 'OPENED_IN') AS opened, "
+        "(SELECT count(*) FROM links t WHERE t.a = s.id AND t.type = 'TOUCHED') AS touched "
+        "FROM records s WHERE s.kind = 'session' AND s.id = ANY(%(ids)s::int[])",
+        {"ids": ids},
     )
     out = dict.fromkeys(ids, (0, 0))
     for row in rows:
@@ -1299,15 +1412,14 @@ def session_link_counts(tx: ManagedTransaction, ids: list[int]) -> dict[int, tup
     return out
 
 
-def sessions_without_summary(
-    tx: ManagedTransaction, scopes: list[str] | None, since: dt.datetime
-) -> list[Record]:
+def sessions_without_summary(tx: Tx, scopes: list[str] | None, since: dt.datetime) -> list[Record]:
     """Closed sessions in the view with no body, closed at or after *since*, oldest first."""
-    rows = tx.run(
-        "MATCH (s:Record:Session) WHERE s.no_summary AND s.closed_at >= $since "
-        "AND s.archived_at IS NULL AND ($scopes IS NULL OR s.scope IN $scopes) "
-        "RETURN s ORDER BY s.closed_at, s.id",
-        since=since,
-        scopes=scopes,
+    rows = tx.all(
+        viewed(
+            "SELECT * FROM records r WHERE r.kind = 'session' AND r.no_summary "
+            "AND r.closed_at >= %(since)s AND r.archived_at IS NULL AND {view} "
+            "ORDER BY r.closed_at, r.id"
+        ),
+        {"since": since, "scopes": scopes},
     )
-    return [Record.from_node(row["s"]) for row in rows]
+    return [Record.from_row(row) for row in rows]

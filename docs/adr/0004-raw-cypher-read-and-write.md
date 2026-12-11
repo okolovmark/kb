@@ -6,7 +6,9 @@ areas: [kb]
 # 0004 Raw Cypher, read and write
 
 Date: 2026-09-11
-Status: accepted
+Status: accepted; amended by [0013](0013-one-postgresql-server-a-database-per-developer.md) (`kb query` runs SQL, read and write, on your
+own kb only; another developer's is read-only, enforced by the database; one field of a record is
+`kb show REF --field F`)
 
 ## Context
 

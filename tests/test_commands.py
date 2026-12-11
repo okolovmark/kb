@@ -1,7 +1,6 @@
 """Every phase 1 command against the fixture DB."""
 
 import json
-import logging
 import time
 from typing import Any
 
@@ -632,7 +631,9 @@ def test_today_and_next_leave_notices_out() -> None:
 @pytest.mark.usefixtures("kb_env")
 def test_today_never_fails(kb_env, tmp_path, monkeypatch) -> None:
     broken = tmp_path / "broken.toml"
-    broken.write_text("[neo4j]\nbolt_port = 1\n")
+    broken.write_text(
+        '[server]\nhost = "127.0.0.1"\nport = 1\nuser = "mark"\nsslmode = "disable"\n'
+    )
     monkeypatch.setenv("KB_CONFIG", str(broken))
     result = kb("today")
     assert result.stdout == ""
@@ -802,8 +803,7 @@ def test_help_of_every_new_command() -> None:
         result = runner.invoke(main, [name, "--help"])
         assert result.exit_code == 0, (name, result.output)
     assert runner.invoke(main, ["sync", "odoo", "--help"]).exit_code == 0
-    assert runner.invoke(main, ["migrate", "state", "--help"]).exit_code == 0
-    assert runner.invoke(main, ["migrate", "nodes", "--help"]).exit_code == 0
+    assert runner.invoke(main, ["migrate", "neo4j", "--help"]).exit_code == 0
 
 
 # --- QC round 1 -------------------------------------------------------------------------
@@ -888,7 +888,7 @@ def test_invalid_rrule_on_one_task_does_not_kill_today() -> None:
     loud = add("Soon", "--due", "2026-09-16")
     kb(
         "query",
-        "MATCH (t:Record {id: $id}) SET t.window_rrule = 'FREQ=BOGUS'",
+        "UPDATE records SET window_rrule = 'FREQ=BOGUS' WHERE id = %(id)s",
         "-p",
         f"id={broken}",
     )
@@ -1024,7 +1024,9 @@ def test_notices_dismiss_refuses_what_is_no_open_notice() -> None:
 @pytest.mark.usefixtures("kb_env")
 def test_notices_count_never_fails(tmp_path, monkeypatch) -> None:
     broken = tmp_path / "broken.toml"
-    broken.write_text("[neo4j]\nbolt_port = 1\n")
+    broken.write_text(
+        '[server]\nhost = "127.0.0.1"\nport = 1\nuser = "mark"\nsslmode = "disable"\n'
+    )
     monkeypatch.setenv("KB_CONFIG", str(broken))
     result = kb("notices")
     assert result.stdout == "" and result.stderr.startswith("kb notices: ")
@@ -1045,34 +1047,26 @@ def test_index_budget_covers_pinned_lines_too() -> None:
     assert kb("index", "--budget", "0", code=2).output.count("0 is not in the range") == 1
 
 
-def test_commands_fail_fast_when_bolt_is_closed(tmp_path, monkeypatch) -> None:
+def test_commands_fail_fast_when_the_server_is_down(tmp_path, monkeypatch) -> None:
     config = tmp_path / "closed.toml"
-    config.write_text("[neo4j]\nbolt_port = 1\n")
+    config.write_text(
+        '[server]\nhost = "127.0.0.1"\nport = 1\nuser = "mark"\nsslmode = "disable"\n'
+        f'password_file = "{tmp_path / "none"}"\nconnect_timeout = 2\n'
+    )
     monkeypatch.setenv("KB_CONFIG", str(config))
-    monkeypatch.setenv("KB_NEO4J_AUTH", str(tmp_path / "none"))
-    expected = "neo4j-kb is not reachable on bolt://127.0.0.1:1: kb status / kb service start"
     started = time.monotonic()
     result = kb("show", "1", code=1)
     assert time.monotonic() - started < 5
-    assert result.output.strip() == f"Error: {expected}"
+    expected = result.output.strip().removeprefix("Error: ")
+    assert expected.startswith("kb server 127.0.0.1:1, database kb_mark: connection failed: ")
+    assert "\n" not in expected
     assert kb("today").stderr.strip() == f"kb today: {expected}"
     assert kb("next").stderr.strip() == f"kb next: {expected}"
     assert json.loads(kb("--json", "today").stdout) == {"error": expected, "tasks": []}
     index = kb("index")
     assert index.stdout.startswith("# kb index ") and index.stdout.count("\n") == 1
     assert index.stderr.strip() == f"kb index: {expected}"
-    assert kb("query", "RETURN 1", code=1).output.strip() == f"Error: {expected}"
-
-
-@pytest.mark.usefixtures("kb_env")
-def test_queries_on_unwritten_properties_raise_no_driver_notifications(caplog) -> None:
-    with caplog.at_level(logging.DEBUG, logger="neo4j.notifications"):
-        result = kb("today", "--scope", "proj")  # archived_at, done_at: no node has them yet
-        assert result.stderr == ""
-        rid = str(add("Lonely"))
-        assert kb("links", rid).stderr == ""  # no RELATED/BLOCKS/... edge exists yet
-        assert kb("search", "lonely").stderr == ""
-    assert [r for r in caplog.records if r.name == "neo4j.notifications"] == []
+    assert kb("query", "SELECT 1", code=1).output.strip() == f"Error: {expected}"
 
 
 # --- summary and index kinds (phase 2) --------------------------------------------------

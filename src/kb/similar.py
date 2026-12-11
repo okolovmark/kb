@@ -1,12 +1,13 @@
 """Similar records: the duplicate check of ``kb add`` and ``kb sync odoo``, and the merge
 proposals of ``kb consolidate``.
 
-Lucene finds the candidates: the new title and summary, escaped, against ``record_text``.
-Lucene's score cannot decide on its own, because it grows with the length of the query: a
-long title scores higher against an unrelated record than a short one against its own
-duplicate. The decision is a cosine of the two records' title and summary words, each word
-weighted by its rarity among all records (IDF), so a shared ticket key or module name counts
-and a shared "the" or "odoo" does not. Calibrated on the store, 2026-10-22: docs/adr/0006.
+kb's search finds the candidates: the words of the new title and summary, BM25-ranked over the
+title, summary and body of the records (docs/adr/0013). The score cannot decide on its own,
+because it grows with the length of the query: a long title scores higher against an unrelated
+record than a short one against its own duplicate. The decision is a cosine of the two
+records' title and summary words, each word weighted by its rarity among all records (IDF), so
+a shared ticket key or module name counts and a shared "the" or "odoo" does not. Calibrated on
+the store, 2026-10-22: docs/adr/0006.
 """
 
 import math
@@ -15,10 +16,8 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from neo4j import ManagedTransaction
-
-from kb.db import FULLTEXT_INDEX
-from kb.records import KNOWLEDGE_KINDS, Record, lucene_escape
+from kb.db import Tx
+from kb.records import IN_VIEW, KNOWLEDGE_KINDS, Record, ranked
 
 THRESHOLD = 0.40
 CANDIDATES = 20
@@ -79,11 +78,8 @@ class Corpus:
             self.size += 1
 
     @classmethod
-    def load(cls, tx: ManagedTransaction) -> Corpus:
-        rows = tx.run(
-            "MATCH (r:Record) WHERE r.kind <> 'session' "
-            "RETURN r.title AS title, r.summary AS summary"
-        )
+    def load(cls, tx: Tx) -> Corpus:
+        rows = tx.all("SELECT title, summary FROM records WHERE kind <> 'session'")
         return cls(f"{row['title']} {row['summary'] or ''}" for row in rows)
 
     def weight(self, word: str) -> float:
@@ -102,14 +98,8 @@ def text_of(rec: Record) -> str:
     return f"{rec.title} {rec.summary or ''}"
 
 
-def candidate_query(text: str) -> str:
-    """*text*, escaped, against each of RANKED_FIELDS."""
-    escaped = lucene_escape(text)
-    return " OR ".join(f"{name}:({escaped})" for name in RANKED_FIELDS)
-
-
 def find(
-    tx: ManagedTransaction,
+    tx: Tx,
     corpus: Corpus,
     *,
     title: str,
@@ -130,23 +120,23 @@ def find(
     mine = words(text)
     if not mine:
         return []
-    rows = tx.run(
-        f"CALL db.index.fulltext.queryNodes('{FULLTEXT_INDEX}', $q) YIELD node, score "
-        "WHERE node.kind IN $kinds AND NOT node.id IN $exclude AND node.archived_at IS NULL "
-        "AND (node.kind <> 'task' OR node.done_at IS NULL) "
-        "AND ($scopes IS NULL OR node.scope IN $scopes) "
-        "AND (NOT $no_odoo OR coalesce(node.source, 'manual') <> 'odoo') "
-        "RETURN node LIMIT $candidates",
-        q=candidate_query(text),
-        kinds=list(family(kind)),
-        exclude=list(exclude),
-        scopes=scopes,
-        no_odoo=no_odoo,
-        candidates=CANDIDATES,
+    candidates = ranked(
+        tx,
+        text,
+        where="r.kind = ANY(%(kinds)s::text[]) AND NOT r.id = ANY(%(exclude)s::int[]) "
+        "AND r.archived_at IS NULL AND (r.kind <> 'task' OR r.done_at IS NULL) "
+        f"AND {IN_VIEW} AND (NOT %(no_odoo)s OR r.source <> 'odoo')",
+        params={
+            "kinds": list(family(kind)),
+            "exclude": list(exclude),
+            "scopes": scopes,
+            "no_odoo": no_odoo,
+        },
+        limit=CANDIDATES,
+        fields=RANKED_FIELDS,
     )
     found = []
-    for row in rows:
-        rec = Record.from_node(row["node"])
+    for rec, _score in candidates:
         similarity = corpus.cosine(mine, words(text_of(rec)))
         if similarity >= THRESHOLD:
             found.append(Similar(rec, similarity))

@@ -1,0 +1,37 @@
+# /etc/kb-server/server.toml: the box-specific values of the kb team server, root-owned, 0644.
+# kb-server init reads it (docs/server.md); a change is applied by
+#   sudo systemctl restart kb-postgresql-setup kb-firewall && sudo systemctl reload kb-postgresql
+
+# the names and addresses developers connect to: the server certificate is made for exactly
+# these, and a client checks the name it dialled against them (sslmode verify-full)
+names = ["kb.example.invalid", "192.0.2.10"]
+
+# who may reach PostgreSQL at all: the VPN's network and the office's, CIDR
+networks = ["198.51.100.0/24", "203.0.113.0/24"]
+
+# where an alert goes: a URL that takes a POST, text (ntfy and the like) or slack (a Slack or
+# Mattermost incoming webhook: {"text": ...}); and/or mail through an MTA on the box
+# (smtp_host, smtp_port: 127.0.0.1:25). Neither: alerts are only logged to the journal.
+alert_url = ""
+alert_format = "text"
+alert_email = []                     # e.g. ["admin@example.invalid"]
+
+# PostgreSQL's port in an nftables table of kb's own; false where a firewall in front of the box
+# does it, or where nft cannot run (some containers)
+firewall = true
+
+# the defaults, for the record; the units of server/module.nix read state_dir and socket_dir
+# at these paths, so those two stay as they are on the box
+# port = 5432
+# backup_dir = "/var/backups/kb"
+# backup_keep_days = 14
+# backup_max_age_hours = 26
+# data_dir = "/var/lib/kb-postgresql/18"
+# state_dir = "/var/lib/kb-server"
+# socket_dir = "/run/kb-postgresql"
+# superuser = "postgres"
+# smtp_host = "127.0.0.1"
+# smtp_port = 25
+# min_free_mb = 1024
+# cert_warn_days = 21
+# shared_buffers = "256MB"

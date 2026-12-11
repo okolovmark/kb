@@ -15,10 +15,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from neo4j import ManagedTransaction
-
 from kb import sync_git, sync_odoo
 from kb.config import Config, config_path
+from kb.db import Tx
 
 UNAVAILABLE = "decision records unavailable"
 OUT_OF_DATE = "decision records may be out of date"
@@ -56,7 +55,7 @@ class Check:
         }
 
 
-def check(tx: ManagedTransaction, cfg: Config, scope: str, now: dt.datetime) -> Check:
+def check(tx: Tx, cfg: Config, scope: str, now: dt.datetime) -> Check:
     """The decision records of *scope*: every enabled Odoo source bound to it, every enabled git
     source with a prefix bound to it, and a kb prefix (kb mode, where kb is the truth)."""
     odoo = [name for name, s in cfg.sources.enabled_odoo().items() if s.scope == scope]
@@ -149,13 +148,15 @@ def _source(
     return status.get("decisions") == 0
 
 
-def _count(tx: ManagedTransaction, scope: str) -> int:
+def _count(tx: Tx, scope: str) -> int:
     """The live decision records of the scope: archived ones (superseded, retired) left out."""
-    row = tx.run(
-        "MATCH (r:Record:Adr {scope: $scope}) WHERE r.archived_at IS NULL RETURN count(r) AS n",
-        scope=scope,
-    ).single()
-    return row["n"] if row else 0
+    return int(
+        tx.value(
+            "SELECT count(*) FROM records WHERE kind = 'adr' AND scope = %(scope)s "
+            "AND archived_at IS NULL",
+            {"scope": scope},
+        )
+    )
 
 
 def config_file() -> str:

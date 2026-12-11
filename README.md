@@ -1,6 +1,7 @@
 # kb
 
-Your notes, your todo and your session history in one graph, on a Neo4j you never have to think about.
+Your notes, your todo and your session history in one store, on your team's PostgreSQL: yours to
+write, your teammates' to read.
 
 ```console
 $ kb today
@@ -23,7 +24,9 @@ on Monday. A ticket grows louder the longer it sits on you. None of them shout o
 
 The same store holds what you know, not only what you owe. A note, a rule you want followed, a
 reference and the session you learned it in are all records, linked to each other, searchable in one
-place, and small enough to hand to an assistant at the start of every session.
+place, and small enough to hand to an assistant at the start of every session. And what one
+developer learned, the others can read: every kb is on one server, each developer writes their
+own, and the database lets nobody else write it.
 
 ## Highlights
 
@@ -33,32 +36,40 @@ place, and small enough to hand to an assistant at the start of every session.
   recurring window, an ageing thread, and a one-off notice that waits, off the standup, until you
   dismiss it.
 - **Scopes keep work and life apart.** A personal record never appears in a project session, and a
-  command reaching across scopes refuses by name instead of leaking the title.
+  command reaching across scopes refuses by name instead of leaking the title. On the server, no
+  other developer sees it at all.
+- **The team's kbs, read-only.** `kb show ivan:369`, `kb search --user ivan …`, or
+  `kb search --team …` across everyone's. The database enforces it: a role per developer, and
+  row-level security hiding the personal records from the rest.
 - **Sessions are records too.** What you did, what it touched and what it opened form one subgraph.
 - **Context by area.** Records carry area tags from a vocabulary the project keeps in its own repo;
   `kb context <task>` lists what is known about those areas, and the rules for the kind of work
   the task does, before the work starts, and `kb add` refuses a record that duplicates an open
   one.
-- **Raw Cypher whenever you want it.** `kb query` reads and writes; the commands are a convenience,
-  not a cage.
-- **Installed through Nix, database included.** One `nix profile install`, one `kb-setup`, no
-  container, no cloud, nothing listening outside loopback.
+- **Search that finds what Lucene found.** kb's own BM25 per field, in plain SQL, measured equal to
+  the Lucene index it replaces.
+- **Raw SQL whenever you want it.** `kb query` reads and writes your own kb; the commands are a
+  convenience, not a cage.
+- **Installed through Nix, the server too.** One `nix profile install`, one `kb-setup`, nothing
+  running on your machine; the server is a Nix configuration for a plain Linux box.
 
 ## Install
 
 ```sh
 nix profile install github:okolovmark/kb
-kb-setup
+kb-setup --host kb.example.invalid --user ivan --sslrootcert server.crt   # asks for the password
 kb status
 ```
 
-`kb-setup` is idempotent and safe to re-run. It renders a Neo4j config, generates a password, writes
-and starts the `neo4j-kb` user service, and creates the schema. Everything it touches lives under
-`~/.config/kb`, `~/.local/share/kb` and one systemd unit, plus the kb plugin on
+The server's admin gives you, in person, a handle, a password and a copy of the server's
+certificate (`kb admin add-user`, [docs/server.md](docs/server.md)). `kb-setup` is idempotent and safe to re-run. It
+writes the `[server]` table of `~/.config/kb/config.toml`, the password and the certificate beside it,
+connects as you over TLS and puts the schema of your database in place, plus the kb plugin on
 `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json` when Claude Code is installed (a standup
 pane and a session journal; `--no-claude-plugin` skips it). `kb status` exits non-zero whenever
-something needs `kb-setup` again, an upgrade included. The exact file list, the upgrade step and the
-disk footprint are in [docs/install.md](docs/install.md).
+the server cannot be reached or something needs `kb-setup` again, an upgrade included. Coming from
+the Neo4j kb: `kb migrate neo4j` ([docs/migration.md](docs/migration.md)). The details are in
+[docs/install.md](docs/install.md).
 
 ## Everyday use
 
@@ -91,6 +102,10 @@ kb add "Payment terms are shared across companies" --kind reference --tag billin
 kb search "payment terms shared across companies billing"   # the words, plus a rephrasing or two
 kb show reference_payment_terms       # by slug or by id
 kb links reference_payment_terms      # what it relates to, blocks or supersedes
+kb show 412 --field body --json       # one field, whole
+
+kb search --team "payment terms"      # every developer's kb, merged
+kb show ivan:369                      # a record of ivan's kb, read-only
 ```
 
 A rule an assistant must follow every session is a pinned record: feedback is pinned when it is
@@ -106,11 +121,11 @@ the summary an assistant reads at session start, `context` lists what is known a
 areas, `consolidate` proposes merges, condensing and archiving of knowledge records (and writes
 nothing), `tags` shows the vocabulary, `session` manages the session record, `sync odoo` and
 `sync git` pull tickets, decision records and a project's glossary in, `backup` and `restore`
-handle the dumps, and `query` takes Cypher.
+handle the dumps, `query` takes SQL, and `admin` adds and removes the team's developers.
 
 ## How it is organised
 
-A **record** is a node with an id, a title, a markdown body and a scope. Its kind is one of `task`,
+A **record** is a row with an id, a title, a markdown body and a scope. Its kind is one of `task`,
 `note`, `howto`, `feedback`, `reference`, `decision`, `adr`, `term` or `session`. Ids are never
 reused, and everything except a task also carries a slug you can type instead of the number; a
 ticket or a decision record also answers to its key (`kb show SHOP-ADR-42`), a glossary term to
@@ -133,7 +148,7 @@ A **scope** is `global`, `personal`, or the name of a project directory you conf
 depends on where you stand: inside a project you see that project plus `global`, and `--scope
 personal` is how you look at the rest.
 
-**Events** are nodes as well, so a record carries its own history: every edit, completion, skip,
+**Events** are rows of their own, so a record carries its own history: every edit, completion, skip,
 snooze and sync, each one stamped with the session that wrote it.
 
 **Relationships** come from a closed vocabulary: `RELATED`, `SUPERSEDES`, `BLOCKS` and `PART_OF`,
@@ -163,28 +178,23 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records (with a `prefix`) and its glossary as terms (`glossary`, `CONTEXT.md` by default), from the default branch; one source per scope; `kb scope adr NAME PREFIX --git` and `kb scope glossary NAME` write one |
 | `adr.prefixes` | empty | scope to key prefix: `kb add --kind adr` there issues `<prefix>-ADR-<n>`; `kb scope adr NAME PREFIX` writes one |
 | `adr.stale_hours` | `24` | how old a synced copy of decision records may be before `kb adr check` and the reads call it unavailable |
-| `neo4j.tx_log_preallocate` | `false` | `true` restores Neo4j's 256 MiB of empty space per transaction log |
+| `server.host`, `server.user` | empty | the team server and your handle; `kb-setup` writes them |
 
 Every key, the Odoo sources and the per-record overrides are in
 [docs/configuration.md](docs/configuration.md).
 
 ## Backups
 
-Manual and native, no timer and no third-party tool:
+The server dumps every developer's kb and the roles each night ([docs/server.md](docs/server.md)).
+Your own, whenever you like:
 
 ```sh
-kb backup                                     # stop, dump to ~/kb-backups/kb-<date>.dump, start
-kb restore ~/kb-backups/kb-2026-09-15.dump
+kb backup                                     # pg_dump to ~/kb-backups/kb_<you>-<date>.dump
+kb restore ~/kb-backups/kb_ivan-2026-12-11.dump
 ```
 
-`restore` dumps the current database before it loads anything, so a truncated archive cannot cost you
-the store.
-
-## Coming from markdown notes
-
-`kb migrate state|nodes|journal` imports the three shapes of a file-based memory and keeps ids,
-slugs, dates and cross-references. Each has a `--dry-run` and writes a report of what it could not
-resolve. Recipes in [docs/migration.md](docs/migration.md).
+`restore` dumps the current database before it loads anything and loads in one transaction, so a
+truncated archive cannot cost you the store.
 
 ## More
 
@@ -193,7 +203,8 @@ resolve. Recipes in [docs/migration.md](docs/migration.md).
 - [docs/configuration.md](docs/configuration.md) — every config key, `.kb/tags.toml`, the Odoo and
   git sources, the glossary file
 - [docs/install.md](docs/install.md) — what is written where, upgrading, footprint
-- [docs/migration.md](docs/migration.md) — importing a markdown memory
+- [docs/server.md](docs/server.md) — the team server: setting it up, developers, backups, alerts
+- [docs/migration.md](docs/migration.md) — moving from the local Neo4j store
 - [docs/adr/](docs/adr/) — why the hard-to-reverse choices were made
 - [DEVELOPMENT.md](DEVELOPMENT.md) — building, testing and changing kb
 

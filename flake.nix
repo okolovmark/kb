@@ -1,5 +1,5 @@
 {
-  description = "kb: personal knowledge graph and todo on Neo4j";
+  description = "kb: personal knowledge graph and todo on PostgreSQL";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -23,7 +23,9 @@
         pkgs = import nixpkgs { inherit system; };
         lib = nixpkgs.lib;
         python = pkgs.python314;
-        neo4j = pkgs.neo4j;
+        # the server is shared (server/); kb only needs the client tools: pg_dump and pg_restore
+        # for kb backup / restore, and initdb and postgres for the test fixture
+        postgresql = pkgs.postgresql_18;
 
         # uv.lock is the source of truth; the flake only reads it.
         workspace = uv2nix.lib.workspace.loadWorkspace { workspaceRoot = ./.; };
@@ -64,9 +66,8 @@
         # version is never bumped per release. A dirty tree gives <rev>-dirty.
         buildRev = self.shortRev or self.dirtyShortRev or "unknown";
 
-        # kb-setup writes this exact store path into the systemd unit, and kb
-        # calls its neo4j-admin for backup/restore. systemctl is deliberately not
-        # on the wrapper PATH: it must be the host's.
+        # kb calls pg_dump / pg_restore from this package for kb backup / restore: their major
+        # version must be at least the server's.
         kb = pkgs.stdenv.mkDerivation {
           pname = "kb";
           version = pythonSet.kb.version;
@@ -74,9 +75,9 @@
           nativeBuildInputs = [ pkgs.makeWrapper ];
           installPhase = ''
             mkdir -p $out/bin
-            for bin in kb kb-setup; do
+            for bin in kb kb-setup kb-server; do
               makeWrapper ${kbEnv}/bin/$bin $out/bin/$bin \
-                --set KB_NEO4J_PACKAGE ${neo4j} \
+                --set-default KB_PG_BIN ${postgresql}/bin \
                 --set KB_BUILD_REV ${buildRev} \
                 --set KB_PLUGIN_DIR $out/share/kb/claude-plugin
             done
@@ -90,7 +91,7 @@
       {
         packages = {
           default = kb;
-          inherit kb neo4j;
+          inherit kb postgresql;
         };
 
         apps = {
@@ -99,9 +100,10 @@
         };
 
         devShells.default = pkgs.mkShell {
-          packages = [ kbDevEnv pkgs.uv neo4j ];
+          # openssl: the server tests make a CA and a certificate as kb-server init does
+          packages = [ kbDevEnv pkgs.uv postgresql pkgs.openssl ];
           env = {
-            KB_NEO4J_PACKAGE = "${neo4j}";
+            KB_PG_BIN = "${postgresql}/bin";
             # uv must not manage a venv beside the nix one
             UV_NO_SYNC = "1";
             UV_PYTHON = "${python}/bin/python3.14";

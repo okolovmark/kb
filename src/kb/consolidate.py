@@ -15,12 +15,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from neo4j import ManagedTransaction
-
 from kb import similar, tags
 from kb.calendar import local_date
 from kb.config import Config
-from kb.records import Record, pin_rank
+from kb.db import Tx
+from kb.records import Record, pin_rank, viewed
 
 KINDS = ("note", "reference", "feedback", "howto")
 ARCHIVE_KINDS = (*KINDS, "decision")
@@ -28,7 +27,7 @@ CONDENSE_BYTES = 10_000
 # a note's tasks closed at least this long ago, and the note untouched since: done with
 CLOSED_DAYS = 14
 DATED = re.compile(r"^\*\*(\d{4}-\d{2}-\d{2}):\*\*", re.MULTILINE)
-WORK_LINKS = "RELATED|PART_OF|BLOCKS"
+WORK_LINKS = ("RELATED", "PART_OF", "BLOCKS")
 
 
 @dataclass
@@ -66,46 +65,53 @@ def kilobytes(size: int) -> str:
     return f"{size / 1000:.1f} KB"
 
 
-def _knowledge(tx: ManagedTransaction, scopes: list[str] | None) -> list[Record]:
-    rows = tx.run(
-        "MATCH (r:Record) WHERE r.kind IN $kinds AND r.archived_at IS NULL "
-        "AND ($scopes IS NULL OR r.scope IN $scopes) RETURN r ORDER BY r.id",
-        kinds=list(ARCHIVE_KINDS),
-        scopes=scopes,
+def _knowledge(tx: Tx, scopes: list[str] | None) -> list[Record]:
+    rows = tx.all(
+        viewed(
+            "SELECT * FROM records r WHERE r.kind = ANY(%(kinds)s::text[]) "
+            "AND r.archived_at IS NULL AND {view} ORDER BY r.id"
+        ),
+        {"kinds": list(ARCHIVE_KINDS), "scopes": scopes},
     )
-    return [Record.from_node(row["r"]) for row in rows]
+    return [Record.from_row(row) for row in rows]
 
 
-def _superseded(tx: ManagedTransaction, ids: list[int]) -> dict[int, Record]:
+def _superseded(tx: Tx, ids: list[int]) -> dict[int, Record]:
     """``{old id: the live record that supersedes it}``."""
-    rows = tx.run(
-        "MATCH (n:Record)-[:SUPERSEDES]->(o:Record) WHERE o.id IN $ids AND n.archived_at IS NULL "
-        "RETURN o.id AS old, n ORDER BY n.id",
-        ids=ids,
+    rows = tx.all(
+        "SELECT l.b AS old, n.* FROM links l JOIN records n ON n.id = l.a "
+        "WHERE l.type = 'SUPERSEDES' AND l.b = ANY(%(ids)s::int[]) AND n.archived_at IS NULL "
+        "ORDER BY n.id",
+        {"ids": ids},
     )
-    return {row["old"]: Record.from_node(row["n"]) for row in rows}
+    return {row["old"]: Record.from_row(row) for row in rows}
 
 
-def _linked_tasks(tx: ManagedTransaction, ids: list[int]) -> dict[int, list[Record]]:
-    rows = tx.run(
-        f"MATCH (r:Record)-[:{WORK_LINKS}]-(t:Record:Task) WHERE r.id IN $ids "
-        "RETURN DISTINCT r.id AS id, t ORDER BY t.id",
-        ids=ids,
+def _linked_tasks(tx: Tx, ids: list[int]) -> dict[int, list[Record]]:
+    rows = tx.all(
+        "SELECT DISTINCT e.near AS near, t.* FROM ("
+        "  SELECT a AS near, b AS far FROM links WHERE type = ANY(%(types)s::text[]) "
+        "  UNION SELECT b, a FROM links WHERE type = ANY(%(types)s::text[])"
+        ") e JOIN records t ON t.id = e.far "
+        "WHERE e.near = ANY(%(ids)s::int[]) AND t.kind = 'task' ORDER BY t.id",
+        {"ids": ids, "types": list(WORK_LINKS)},
     )
     out: dict[int, list[Record]] = {}
     for row in rows:
-        out.setdefault(row["id"], []).append(Record.from_node(row["t"]))
+        out.setdefault(row["near"], []).append(Record.from_row(row))
     return out
 
 
-def _knowledge_links(tx: ManagedTransaction, ids: list[int]) -> dict[int, int]:
+def _knowledge_links(tx: Tx, ids: list[int]) -> dict[int, int]:
     """``{id: live knowledge records it is linked to}``: what other knowledge still points at."""
-    rows = tx.run(
-        f"MATCH (r:Record)-[:{WORK_LINKS}|SUPERSEDES]-(k:Record) WHERE r.id IN $ids "
-        "AND k.kind IN $kinds AND k.archived_at IS NULL "
-        "RETURN r.id AS id, count(DISTINCT k) AS n",
-        ids=ids,
-        kinds=list(ARCHIVE_KINDS),
+    rows = tx.all(
+        "SELECT e.near AS id, count(DISTINCT k.id) AS n FROM ("
+        "  SELECT a AS near, b AS far FROM links WHERE type = ANY(%(types)s::text[]) "
+        "  UNION ALL SELECT b, a FROM links WHERE type = ANY(%(types)s::text[])"
+        ") e JOIN records k ON k.id = e.far "
+        "WHERE e.near = ANY(%(ids)s::int[]) AND k.kind = ANY(%(kinds)s::text[]) "
+        "AND k.archived_at IS NULL GROUP BY e.near",
+        {"ids": ids, "types": [*WORK_LINKS, "SUPERSEDES"], "kinds": list(ARCHIVE_KINDS)},
     )
     return {row["id"]: row["n"] for row in rows}
 
@@ -129,7 +135,8 @@ def _merges(
 
     best: dict[frozenset[int], float] = {}
     for a, b, score in similar.pairs(corpus, recs):
-        if areas[a.id] != areas[b.id]:
+        # a personal record and a shared one never merge (records.check_mergeable)
+        if areas[a.id] != areas[b.id] or (a.scope == "personal") != (b.scope == "personal"):
             continue
         best[frozenset((a.id, b.id))] = score
         parent[root(a.id)] = root(b.id)
@@ -236,9 +243,7 @@ def _archives(
     return out
 
 
-def propose(
-    tx: ManagedTransaction, cfg: Config, scopes: list[str] | None, today: dt.date
-) -> list[Proposal]:
+def propose(tx: Tx, cfg: Config, scopes: list[str] | None, today: dt.date) -> list[Proposal]:
     """Merge, condense and archive proposals over the knowledge records in the view."""
     recs = _knowledge(tx, scopes)
     ids = [r.id for r in recs]
