@@ -228,15 +228,18 @@ def render_conf(cfg: ServerConfig, source: Path) -> str:
 
 def render_hba(cfg: ServerConfig, source: Path) -> str:
     """pg_hba.conf: the superuser by peer on the socket, everyone else by password; over the
-    network TLS only, from the configured networks only, everything else refused."""
+    network a connection without TLS refused first, from anywhere, then TLS with a password from
+    the configured networks only, everything else refused."""
     rows = [
         ("local", "all", cfg.superuser, "", "peer"),
         ("local", "all", "all", "", "scram-sha-256"),
+        ("hostnossl", "all", "all", "0.0.0.0/0", "reject"),
+        ("hostnossl", "all", "all", "::/0", "reject"),
         *(("hostssl", "all", "all", net, "scram-sha-256") for net in cfg.networks),
         ("host", "all", "all", "0.0.0.0/0", "reject"),
         ("host", "all", "all", "::/0", "reject"),
     ]
-    body = "\n".join(f"{t:<8} {d:<4} {u:<10} {a:<20} {m}".rstrip() for t, d, u, a, m in rows)
+    body = "\n".join(f"{t:<9} {d:<4} {u:<10} {a:<20} {m}".rstrip() for t, d, u, a, m in rows)
     return HEADER.format(config=source) + body + "\n"
 
 

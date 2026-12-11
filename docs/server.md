@@ -75,9 +75,13 @@ sudo -u postgres psql -h /run/kb-postgresql -c 'SELECT version()'
 
 ## Rules it enforces
 
-- **TLS only, by password.** Over the network PostgreSQL takes `hostssl` connections with a SCRAM
-  password, from `networks` only; everything else is refused before a password is asked
-  (`pg_hba.conf`), and the nftables table drops the port for any other address.
+- **TLS only, by password.** Over the network a connection without TLS is refused first
+  (`hostnossl ... reject`), from anywhere; PostgreSQL takes `hostssl` connections with a SCRAM
+  password from `networks` only, and refuses everything else before a password is asked
+  (`pg_hba.conf`); the nftables table drops the port for any other address. Clients check the
+  server's name against its certificate (`verify-full`), so they connect by one of `names`: an
+  address works until a DNS name exists, and adding the name to `names` later makes a new server
+  certificate from the same CA, the clients' `ca.crt` unchanged.
 - **Roles.** `kb_<handle>` owns `kb_<handle>` and writes it; through `kb_team` it reads every other
   kb database, never their personal records (row-level security), and writes nothing there: no
   table, no temporary table, no schema, no large object (`kb-postgresql-roles` revokes the
@@ -127,10 +131,11 @@ watch the port.
 ## Containers
 
 The box may be an unprivileged container (LXC): root inside it is an ordinary user outside.
-- **Nix.** The daemon runs; a build sandbox may not, so let builds run without one where it
-  cannot: `sandbox = true` and `sandbox-fallback = true` in `/etc/nix/nix.conf`. In such a
-  container `build-users-group` is often left empty (`build-users-group =`), the daemon building as
-  root. Nothing on the host needs to change for that.
+- **Nix.** The daemon runs. Its build sandbox needs user namespaces inside the container: with the
+  container's nesting feature on (Proxmox: `nesting=1`) `sandbox = true` works as on a VM; check
+  with `unshare --user --map-root-user --mount --pid --fork true`. Without nesting,
+  `sandbox-fallback = true` lets builds run outside the sandbox. Such a container often leaves
+  `build-users-group` empty (`build-users-group =`), the daemon building as root.
 - **PostgreSQL** runs as in a VM. Its unit asks for no `OOMScoreAdjust`, which an unprivileged
   container cannot lower.
 - **The firewall.** nftables runs inside the container's own network namespace in most setups;

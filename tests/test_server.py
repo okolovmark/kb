@@ -145,9 +145,14 @@ def test_init_is_idempotent_and_renders_the_box(box: Box) -> None:
     cfg = box.cfg
     assert server.init(cfg, box.config) == []
     hba = cfg.hba_file.read_text()
-    assert f"local    all  {cfg.superuser}" in hba and "peer" in hba
-    assert "hostssl  all  all        127.0.0.1/32         scram-sha-256" in hba
-    assert hba.rstrip().endswith("host     all  all        ::/0                 reject")
+    assert f"local     all  {cfg.superuser}" in hba and "peer" in hba
+    lines = [line for line in hba.splitlines() if not line.startswith("#")]
+    assert lines[2:4] == [
+        "hostnossl all  all        0.0.0.0/0            reject",
+        "hostnossl all  all        ::/0                 reject",
+    ]
+    assert lines[4] == "hostssl   all  all        127.0.0.1/32         scram-sha-256"
+    assert lines[-1] == "host      all  all        ::/0                 reject"
     assert "\nhost     all  all        127.0.0.1" not in hba  # no plain-text network line
     conf = cfg.conf_file.read_text()
     assert "ssl = on" in conf and "password_encryption = 'scram-sha-256'" in conf
