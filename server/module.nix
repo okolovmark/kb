@@ -82,6 +82,9 @@ in
     # kb_team and kb_admin, once PostgreSQL answers
     kb-postgresql-roles = {
       description = "kb server: the team and admin roles";
+      # a switch restarts a changed unit, and this oneshot raced the target's start and was
+      # killed (a false alert); it runs at boot, or by hand: systemctl restart kb-postgresql-roles
+      restartIfChanged = false;
       wantedBy = [ "system-manager.target" ];
       requires = [ "kb-postgresql.service" ];
       after = [ "kb-postgresql.service" ];
@@ -98,6 +101,8 @@ in
 
     kb-backup = {
       description = "kb server: nightly dumps of every kb database and the roles";
+      # run by its timer only: a switch would start it (and kill it half-way)
+      restartIfChanged = false;
       requires = [ "kb-postgresql.service" ];
       after = [ "kb-postgresql.service" ];
       path = tools;
@@ -113,6 +118,7 @@ in
     # PostgreSQL answers, disk, last backup, certificate; posts when what is wrong changes
     kb-check = {
       description = "kb server: health check";
+      restartIfChanged = false;
       # the timer fires at once on the first activation: not before the user it runs as exists
       after = [ "kb-postgresql-setup.service" ];
       path = tools;

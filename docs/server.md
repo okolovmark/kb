@@ -180,7 +180,10 @@ lines for `postgres`, `kb_admin` and `kb_team` already exist and only warn), the
   3. Copy `/var/lib/kb-server/tls/server.crt` to every developer, in person or over a channel you
      trust, with its SHA-256; each runs `kb-setup --sslrootcert server.crt`, which prints it.
      The admin's own copy goes to `~/.config/kb/server.crt` the same way.
-- **kb or PostgreSQL**: `nix flake update` in `server/`, then `switch` again. A new PostgreSQL major
-  version needs `pg_upgrade`, by hand.
+- **kb or PostgreSQL**: `nix flake update` in `server/`, then `switch` again. A switch restarts
+  `kb-postgresql-setup` and `kb-firewall` when they change; `kb-backup` and `kb-check` take the new
+  kb at their next run, and `kb-postgresql-roles` at the next boot or with `sudo systemctl restart
+  kb-postgresql-roles` (it is safe to run again). A new PostgreSQL major version needs
+  `pg_upgrade`, by hand.
 - **Taking it away**: `sudo nix run github:numtide/system-manager -- deactivate` stops and removes
   the units; `/var/lib/kb-postgresql`, `/var/lib/kb-server` and `/var/backups/kb` stay.
