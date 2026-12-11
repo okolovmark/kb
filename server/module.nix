@@ -113,6 +113,8 @@ in
     # PostgreSQL answers, disk, last backup, certificate; posts when what is wrong changes
     kb-check = {
       description = "kb server: health check";
+      # the timer fires at once on the first activation: not before the user it runs as exists
+      after = [ "kb-postgresql-setup.service" ];
       path = tools;
       environment = env;
       serviceConfig = {
@@ -129,7 +131,8 @@ in
       environment = env;
       serviceConfig = {
         Type = "oneshot";
-        User = user;
+        # a user of its own, which always exists: a failed setup may not have made postgres yet
+        DynamicUser = true;
         ExecStart = "${kbServer} alert 'unit %i failed'";
       };
     };
