@@ -88,7 +88,7 @@ Facts are the same command with a kind:
 ```sh
 kb add "Payment terms are shared across companies" --kind reference --tag billing \
   --summary "One term record serves every company, since the 2026 cleanup." --body-file note.md
-kb search "payment terms"
+kb search "payment terms shared across companies billing"   # the words, plus a rephrasing or two
 kb show reference_payment_terms       # by slug or by id
 kb links reference_payment_terms      # what it relates to, blocks or supersedes
 ```

@@ -733,7 +733,7 @@ def test_archive_supersede_merge_promote() -> None:
 
 HEADER = (
     "# kb index 2026-09-14 (proj) — generated, do not edit; write with kb add/append, "
-    "read with kb show <id|slug>, search with kb search"
+    "read with kb show <id|slug>, search with kb search (the query plus 2-3 rephrasings)"
 )
 
 
