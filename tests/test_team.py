@@ -385,6 +385,13 @@ def test_add_user_and_remove_user(kb_env, monkeypatch) -> None:
 def test_add_user_refuses_a_bad_handle_and_a_kept_database(kb_env) -> None:
     admin_auth = kb_env.home / "admin-auth"
     admin_auth.write_text(kb_env.server.admin_password + "\n")
+    nothing = kb(
+        "admin", "--password-file", str(admin_auth), "add-user", "vera",
+        "--cert-out", str(kb_env.home / "vera.crt"), code=2,
+    ).output  # fmt: skip
+    assert "no copy of the server's certificate here to hand over" in nothing
+    with kb_env.server.superuser() as conn:
+        assert not admin.role_exists(conn, "kb_vera")  # refused before anything was made
     assert (
         "not a handle"
         in kb("admin", "--password-file", str(admin_auth), "add-user", "Bad-1", code=1).output

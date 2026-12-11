@@ -3608,14 +3608,20 @@ def admin_add_user(app: App, handle: str, cert_out: Path | None) -> None:
             **db.conninfo(server, user=user, dbname=dbname, password=password), autocommit=True
         )
 
+    host = server.host
+    # the admin's own copy, which the TLS of this very connection is checked against
+    cert = server.sslrootcert if not str(host).startswith("/") else None
+    pem = cert.read_text() if cert is not None and cert.exists() else None
+    if cert_out is not None and pem is None:
+        # said before the developer exists, not after
+        raise click.UsageError(
+            "--cert-out: no copy of the server's certificate here to hand over "
+            f"({cert or 'a unix socket has none'})"
+        )
     with cli_errors():
         db.check_handle(handle)
         with admin_connection(app) as conn:
             made = admin.add_user(conn, handle, connect_as=connect_as)
-    host = server.host
-    # the admin's own copy, which the TLS of this very connection was checked against
-    cert = server.sslrootcert if not str(host).startswith("/") else None
-    pem = cert.read_text() if cert is not None and cert.exists() else None
     if pem is not None and cert_out is not None:
         with cli_errors():
             cert_out.write_text(pem)
