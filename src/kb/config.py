@@ -44,6 +44,9 @@ scope = ""                               # kb scope the records get, one source 
 prefix = ""                              # docs/adr keyed <prefix>-ADR-<n>: KB-ADR-11; empty = none
 glossary = "CONTEXT.md"                  # one term record per **Term**:; empty = none
 
+[adr]
+stale_hours = 24                         # a copy of synced decision records older is unavailable
+
 [adr.prefixes]                           # scope = "PREFIX": kb add --kind adr issues PREFIX-ADR-<n>
 # my-project = "MYP"
 
@@ -146,8 +149,10 @@ class Sources:
 
 @dataclass(frozen=True)
 class Adr:
-    """``[adr]``: the key prefix of each scope whose decision records are written in kb."""
+    """``[adr]``: the age past which a synced copy of decision records is unavailable, and the
+    key prefix of each scope whose decision records are written in kb."""
 
+    stale_hours: int
     prefixes: dict[str, str]
 
 
@@ -289,10 +294,12 @@ def git_path(cfg: Config, source: GitSource) -> Path | None:
 
 
 def _check_decision_records(cfg: Config) -> None:
-    """Every enabled git source has a scope (global, personal or a ``[scopes]`` name) of its
-    own, a checkout, and something to read: a prefix (docs/adr), a glossary or both; every
-    ``[adr.prefixes]`` entry names such a scope; and no prefix is given twice, since a prefix
-    is a key space."""
+    """``[adr] stale_hours`` is one hour or more; every enabled git source has a scope (global,
+    personal or a ``[scopes]`` name) of its own, a checkout, and something to read: a prefix
+    (docs/adr), a glossary or both; every ``[adr.prefixes]`` entry names such a scope; and no
+    prefix is given twice, since a prefix is a key space."""
+    if cfg.adr.stale_hours < 1:
+        raise ConfigError(f"adr.stale_hours: {cfg.adr.stale_hours} is not a number of hours")
     known = ("global", "personal", *cfg.scopes)
     owner: dict[str, str] = {}
 

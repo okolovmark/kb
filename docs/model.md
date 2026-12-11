@@ -275,6 +275,13 @@ added by hand stays. A record gone from its source is archived (`gone from Odoo`
 [configuration.md](configuration.md#odoo-sources) and
 [configuration.md](configuration.md#git-sources).
 
+A copy kb cannot vouch for is said, never served as an empty answer: `kb adr check` names a scope
+without a source of decision records, a source that never synced, an Odoo without the model, an
+empty copy no sync explains and a copy older than `[adr] stale_hours` as `decision records
+unavailable` (exit 1), a failed sync with a younger copy as `decision records may be out of date`,
+and `kb search --kind adr`, `kb show` of a decision record and `kb context` print the same lines
+on stderr ([configuration.md](configuration.md#whether-the-copy-can-be-read)).
+
 In kb mode kb issues the key, from the scope's prefix in `[adr.prefixes]`
 ([configuration.md](configuration.md#decision-records)):
 

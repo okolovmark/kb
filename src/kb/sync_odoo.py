@@ -1038,9 +1038,14 @@ def write_meta(
     error: str | None,
     count: int | None,
     untracked: int | None = None,
+    decisions: int | None = None,
 ) -> None:
     """``(:Meta {name: 'odoo_sync:<source>'})``: the outcome of the last run; counts kept when
-    None. The first run of the source ``default`` takes the legacy record over, counts and all."""
+    None. A successful run sets ``ok_at``, which a failure keeps: the time of the copy kb holds.
+    It also says whether the Odoo has ``project.decision.record`` (``decision_model``) and how
+    many records of the project it gave (``decisions``, removed when it has none), so kb adr
+    check tells a project without decision records from a copy that never came. The first run
+    of the source ``default`` takes the legacy record over, counts and all."""
     if source == LEGACY_SOURCE:
         tx.run(
             "MATCH (m:Meta {name: $legacy}) "
@@ -1049,6 +1054,10 @@ def write_meta(
             name=meta_name(source),
         )
     props: dict[str, Any] = {"at": at, "ok": ok, "error": error}
+    if ok:
+        props["ok_at"] = at
+        props["decision_model"] = decisions is not None
+        props["decisions"] = decisions  # None removes the property
     if count is not None:
         props["count"] = count
     if untracked is not None:
