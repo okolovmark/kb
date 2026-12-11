@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner, Result
 
-from kb import migrate_nodes
+from kb import calendar, migrate_nodes
 from kb.cli import main
 from kb.config import load
 from kb.records import RecordError
@@ -44,6 +44,12 @@ def record_count(kb_env) -> int:
 @pytest.fixture
 def cfg(tmp_path: Path):
     return load(path=tmp_path / "none.toml", home=tmp_path)  # defaults: Asia/Manila
+
+
+def kb_day(at: str, cfg) -> dt.date:
+    """The kb-timezone date of an event timestamp. KB_TODAY fixes that date, not the UTC one:
+    from 00:00 to 08:00 in Manila the UTC date is still the day before."""
+    return calendar.local_date(dt.datetime.fromisoformat(at), cfg)
 
 
 # --- parsing ----------------------------------------------------------------------------
@@ -274,7 +280,7 @@ def test_scope_errors_come_before_any_write(kb_env, tmp_path: Path) -> None:
     assert record_count(kb_env) == 0
 
 
-def test_migrate_creates_records_events_and_links(kb_env, tmp_path: Path) -> None:
+def test_migrate_creates_records_events_and_links(kb_env, tmp_path: Path, cfg) -> None:
     scope_file = tmp_path / "scopes.txt"
     scope_file.write_text("# personal notes\nuser_role personal\nnot_in_dir global\n")
     result = kb("migrate", "nodes", str(NODES), "--scope", "proj", "--scope-file", str(scope_file))
@@ -300,7 +306,7 @@ def test_migrate_creates_records_events_and_links(kb_env, tmp_path: Path) -> Non
     ]
     assert fb["events"][1]["at"] == "2026-08-17T16:00:00+00:00"
     assert fb["events"][2]["at"] == "2026-04-08T16:00:00+00:00"
-    assert fb["events"][0]["at"].startswith("2026-09-14")  # the link pass runs now
+    assert kb_day(fb["events"][0]["at"], cfg) == dt.date(2026, 9, 14)  # the link pass runs now
     assert [(lk["type"], lk["direction"]) for lk in fb["links"]] == [("RELATED", "->")]
 
     user = kb_json("show", "user_role")
@@ -441,7 +447,7 @@ def test_report_into_a_missing_directory_fails_before_writing(kb_env, tmp_path: 
 
 
 @pytest.mark.usefixtures("kb_env")
-def test_dated_now_files_are_reported(tmp_path: Path) -> None:
+def test_dated_now_files_are_reported(tmp_path: Path, cfg) -> None:
     nodes = tmp_path / "nodes"
     nodes.mkdir()
     (nodes / "undated.md").write_text("---\nname: undated\n---\nbody [[dated]]\n")
@@ -451,7 +457,8 @@ def test_dated_now_files_are_reported(tmp_path: Path) -> None:
     real = kb("migrate", "nodes", str(nodes), "--scope", "proj")
     assert "## Dated now, no date in the frontmatter (1)\n- undated.md" in real.output
     rec = kb_json("show", "undated")
-    assert rec["created_at"] == rec["updated_at"] and rec["created_at"].startswith("2026-09-14")
+    assert rec["created_at"] == rec["updated_at"]
+    assert kb_day(rec["created_at"], cfg) == dt.date(2026, 9, 14)
 
 
 @pytest.mark.usefixtures("kb_env")
