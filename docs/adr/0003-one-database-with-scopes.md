@@ -8,7 +8,8 @@ areas: [kb]
 Date: 2026-09-11
 Status: accepted; amended by [0013](0013-one-postgresql-server-a-database-per-developer.md) (one database per developer on the team's
 server, the scopes inside it; the personal scope is hidden from the other developers by the
-database, not only by the view)
+database, not only by the view) and [0014](0014-a-project-scope-can-be-private.md) (a project
+scope can be made private, hidden from the team as personal is)
 
 ## Context
 

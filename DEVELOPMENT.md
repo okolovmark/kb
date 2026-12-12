@@ -4,7 +4,7 @@ Building, testing and changing kb, and where the code lives. Back to the [README
 
 ```sh
 nix develop                           # Python 3.14 venv: kb editable from src/, pytest, ruff, uv; PostgreSQL 18 and openssl on PATH; KB_PG_BIN set
-pytest                                # 417 tests; one throwaway PostgreSQL per run on a unix socket in a temp dir, ~60 s
+pytest                                # 428 tests; one throwaway PostgreSQL per run on a unix socket in a temp dir, ~60 s
 ruff check . && ruff format --check .
 claude plugin test claude-plugin      # the Claude Code plugin; claude plugin validate claude-plugin checks its manifest and hooks
 uv lock                               # after editing dependencies; uv.lock is what the flake builds (UV_NO_SYNC=1 in the shell)

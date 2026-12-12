@@ -135,8 +135,8 @@ def _merges(
 
     best: dict[frozenset[int], float] = {}
     for a, b, score in similar.pairs(corpus, recs):
-        # a personal record and a shared one never merge (records.check_mergeable)
-        if areas[a.id] != areas[b.id] or (a.scope == "personal") != (b.scope == "personal"):
+        # a private record and a shared one never merge (records.check_mergeable)
+        if areas[a.id] != areas[b.id] or a.private != b.private:
             continue
         best[frozenset((a.id, b.id))] = score
         parent[root(a.id)] = root(b.id)

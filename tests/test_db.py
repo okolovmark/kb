@@ -29,7 +29,7 @@ def test_bootstrap_is_idempotent_and_complete(kb_env):
         assert db.schema_present(tx)
         assert db.counter_value(tx) == db.COUNTER_START
     tables = {r["tablename"] for r in kb_env.sql("SELECT tablename FROM pg_tables")}
-    assert {*db.DERIVED_TABLES, "meta", "counters"} <= tables
+    assert {*db.DERIVED_TABLES, *db.OWNER_TABLES} <= tables
     secured = {
         r["relname"] for r in kb_env.sql("SELECT relname FROM pg_class WHERE relrowsecurity")
     }
@@ -159,3 +159,102 @@ def test_handles(handle):
 def test_bad_handles(handle):
     with pytest.raises(db.DbError, match="not a handle"):
         db.check_handle(handle)
+
+
+# version 1's index trigger, as it was before private scopes (docs/adr/0013)
+V1_INDEX = """CREATE OR REPLACE FUNCTION kb_index_record() RETURNS trigger LANGUAGE plpgsql AS $f$
+BEGIN
+    DELETE FROM postings WHERE record_id = NEW.id;
+    DELETE FROM field_lengths WHERE record_id = NEW.id;
+    WITH terms AS (
+        SELECT f.field, t.term
+        FROM (VALUES ('title', NEW.title), ('summary', NEW.summary), ('body', NEW.body),
+                     ('brief', NEW.brief)) AS f (field, txt),
+             LATERAL kb_tokens(f.txt) AS t (term)
+    ), lengths AS (
+        SELECT field, count(*) AS dl FROM terms GROUP BY field
+    ), stored AS (
+        INSERT INTO field_lengths (record_id, field, dl, personal)
+        SELECT NEW.id, field, dl, NEW.scope = 'personal' FROM lengths
+    )
+    INSERT INTO postings (term, field, record_id, tf, dl, personal)
+    SELECT t.term, t.field, NEW.id, count(*), l.dl, NEW.scope = 'personal'
+    FROM terms t JOIN lengths l USING (field) GROUP BY t.field, t.term, l.dl;
+    RETURN NULL;
+END
+$f$"""
+
+
+def downgrade_to_v1(env) -> None:
+    """The database as version 1 left it: no private column, flag or table, the index's
+    column called personal, the policies on the scope, version 1 in meta."""
+    for table in db.DERIVED_TABLES:
+        env.sql(f"DROP POLICY IF EXISTS team_read ON {table}")
+    env.sql("DROP TRIGGER records_private ON records")
+    env.sql("DROP TRIGGER records_index_update ON records")  # it names the column
+    env.sql("DROP FUNCTION kb_record_private()")
+    env.sql("DROP TABLE private_scopes")
+    env.sql("ALTER TABLE records DROP COLUMN private")  # takes records_view with it
+    env.sql(
+        "CREATE INDEX records_view ON records (id) "
+        "INCLUDE (scope, kind, archived_at, done_at, source)"
+    )
+    env.sql("ALTER TABLE postings RENAME COLUMN private TO personal")
+    env.sql("ALTER TABLE field_lengths RENAME COLUMN private TO personal")
+    env.sql(V1_INDEX)
+    env.sql(
+        """CREATE OR REPLACE TRIGGER records_index_update
+        AFTER UPDATE OF id, scope, title, summary, body, brief ON records FOR EACH ROW
+        WHEN (OLD.id IS DISTINCT FROM NEW.id OR OLD.scope IS DISTINCT FROM NEW.scope
+              OR OLD.title IS DISTINCT FROM NEW.title OR OLD.summary IS DISTINCT FROM NEW.summary
+              OR OLD.body IS DISTINCT FROM NEW.body OR OLD.brief IS DISTINCT FROM NEW.brief)
+        EXECUTE FUNCTION kb_index_record()"""
+    )
+    for table, condition in {
+        "records": "scope <> 'personal'",
+        "postings": "NOT personal",
+        "field_lengths": "NOT personal",
+    }.items():
+        env.sql(f"CREATE POLICY team_read ON {table} FOR SELECT TO kb_team USING ({condition})")
+    env.sql("UPDATE meta SET props = '{\"version\": 1}' WHERE name = 'schema'")
+
+
+def test_bootstrap_upgrades_a_version_1_database_in_place(kb_env):
+    """kb-setup on a version-1 database: every record kept, personal ones private, the index's
+    flag renamed and still right, the team's policies on the flag, version 2 in meta."""
+    insert(kb_env, 1, title="Shared stock note")
+    insert(kb_env, 2, scope="personal", title="Personal stock note")
+    downgrade_to_v1(kb_env)
+    with db.transaction(kb_env.conn) as tx:
+        assert db.stored_version(tx) == 1
+        assert not db.schema_present(tx)
+    insert_v1 = "SELECT count(*) FROM postings WHERE personal AND record_id = 2"
+    assert kb_env.value(insert_v1) > 0
+    assert db.bootstrap_schema(kb_env.conn) == []
+    with db.transaction(kb_env.conn) as tx:
+        assert db.stored_version(tx) == db.SCHEMA_VERSION
+        assert db.schema_present(tx)
+    flags = {r["id"]: r["private"] for r in kb_env.sql("SELECT id, private FROM records")}
+    assert flags == {1: False, 2: True}
+    by_record = {
+        r["record_id"]: r["flags"]
+        for r in kb_env.sql(
+            "SELECT record_id, array_agg(DISTINCT private) AS flags FROM postings "
+            "GROUP BY record_id"
+        )
+    }
+    assert by_record == {1: [False], 2: [True]}
+    quals = {
+        r["tablename"]: r["qual"]
+        for r in kb_env.sql(
+            "SELECT tablename, qual FROM pg_policies WHERE policyname = 'team_read'"
+        )
+    }
+    assert set(quals) == set(db.DERIVED_TABLES)
+    assert all("private" in q and "personal" not in q for q in quals.values()), quals
+    view = kb_env.value("SELECT indexdef FROM pg_indexes WHERE indexname = 'records_view'")
+    assert "private" in view
+    # and it now hides a project scope too
+    with db.transaction(kb_env.conn) as tx:
+        assert db.set_private(tx, "proj", True) == (True, 1)
+    assert kb_env.value("SELECT count(*) FROM postings WHERE NOT private") == 0

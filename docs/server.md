@@ -87,7 +87,7 @@ sudo -u postgres psql -h /run/kb-postgresql -c 'SELECT version()'
   with its SHA-256 to read out); `kb-setup` takes it from the developer and prints the same
   SHA-256.
 - **Roles.** `kb_<handle>` owns `kb_<handle>` and writes it; through `kb_team` it reads every other
-  kb database, never their personal records (row-level security), and writes nothing there: no
+  kb database, never their personal records or private projects (row-level security), and writes nothing there: no
   table, no temporary table, no schema, no large object (`kb-postgresql-roles` revokes the
   large-object functions in `template1` and every kb database). `kb_admin` creates roles and
   databases and reads nothing. `postgres`, the superuser, logs in only on the box's socket, as the

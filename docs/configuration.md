@@ -106,7 +106,10 @@ and comment of the file as it was, so a hand-edited config stays readable.
   would leave its records behind, so do that by hand.
 - **Reserved names:** `global`, `personal` and `all` are kb's own and cannot be taken.
 
-`kb scope list` prints every scope with its path and marks a path that no longer exists.
+`kb scope list` prints every scope with its path and marks a path that no longer exists, and a
+scope you made private (`kb scope private NAME`, or `kb scope add NAME PATH --private`): which are
+private is your database's, not the config's, so with the server out of reach the list says it does
+not know ([model.md](model.md#private-projects)).
 `kb scope which [PATH]` prints the scope a directory is in (the longest matching path wins, the
 same rule every command uses for the current directory) and exits 3 when it is in none, which is
 how a project's session hook can tell that the project is not registered yet.
@@ -182,8 +185,8 @@ What the tags mean and which commands check them: [model.md](model.md#tags).
 `kb query "<sql>" [-p K=V ...] [--user HANDLE]` runs SQL on your database, read or write: one
 JSON object per row on stdout, `rows: N` on stderr for a write. A parameter is `%(K)s` in the
 statement; a `V` that parses as JSON is passed as JSON, otherwise as a string. With `--user` it
-reads another developer's database in a read-only transaction, where their personal records are
-not there at all. The tables are in [model.md](model.md#the-tables). A Cypher statement is
+reads another developer's database in a read-only transaction, where their private records,
+personal and of their private projects, are not there at all. The tables are in [model.md](model.md#the-tables). A Cypher statement is
 answered with the replacement: for one field of one record, `kb show REF --field F --json`.
 
 ```sh

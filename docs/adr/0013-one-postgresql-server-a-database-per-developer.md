@@ -11,7 +11,10 @@ Date: 2026-12-11
 Status: accepted; supersedes [0001](0001-neo4j-community-is-the-canonical-store.md); amends
 [0003](0003-one-database-with-scopes.md), [0004](0004-raw-cypher-read-and-write.md),
 [0005](0005-records-events-and-links-in-the-graph.md) and
-[0006](0006-search-stays-lexical-with-the-summary-indexed.md)
+[0006](0006-search-stays-lexical-with-the-summary-indexed.md); amended by
+[0014](0014-a-project-scope-can-be-private.md) (a project scope can be private: the policies
+test a `private` flag the database writes from the scope, and the index's `personal` column is
+`private`)
 
 ## Context
 

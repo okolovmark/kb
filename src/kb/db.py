@@ -2,8 +2,9 @@
 
 One database per developer, ``kb_<handle>``, owned by the role ``kb_<handle>`` (docs/adr/0013).
 The owner owns every table, so row-level security never applies to them; every other developer
-reads through the group role ``kb_team``: SELECT only, and the policies below hide the scope
-``personal`` from it in every table derived from a record.
+reads through the group role ``kb_team``: SELECT only, and the policies below hide every private
+record from it (the scope ``personal`` and the scopes the owner made private, docs/adr/0014) in
+every table derived from a record.
 """
 
 import datetime as dt
@@ -25,7 +26,9 @@ from kb.config import HANDLE_RE, Config, Server
 COUNTER_NAME = "record"
 # ids 1..264 were reserved for the migrated state.md items; the first next_id() returns 265
 COUNTER_START = 264
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# the scope that is always private; a project scope is private when private_scopes names it
+PERSONAL = "personal"
 # the group every developer's role is in: read-only access to every other kb_* database
 TEAM_ROLE = "kb_team"
 # kb admin add-user / remove-user: CREATEDB and CREATEROLE, never BYPASSRLS, no data access
@@ -39,8 +42,10 @@ SEARCH_FIELDS = ("title", "summary", "body", "brief")
 # and plus signs split (docs/adr/0013). The trigger runs the same pattern in Postgres; a query
 # is tokenized here.
 TOKEN = re.compile(r"\w+(?:[.'’:]\w+)*")  # noqa: RUF001 - U+2019 is part of the pattern
-# the tables derived from a record: row-level security hides the personal scope in each
+# the tables derived from a record: row-level security hides the private records in each
 DERIVED_TABLES = ("records", "events", "links", "postings", "field_lengths")
+# the owner's alone, never granted to the team: which project scopes are private
+OWNER_TABLES = ("meta", "counters", "private_scopes")
 DATETIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?[+-]\d{2}:\d{2}")
 
 
@@ -248,14 +253,18 @@ TABLES = (
         closed_at timestamptz,
         reason text,
         no_summary boolean NOT NULL DEFAULT false,
-        title_hint text
+        title_hint text,
+        -- hidden from the team: written by the trigger records_private from the scope, never
+        -- by hand (docs/adr/0014)
+        private boolean NOT NULL DEFAULT false
     )""",
     "CREATE INDEX IF NOT EXISTS records_kind ON records (kind)",
     "CREATE INDEX IF NOT EXISTS records_scope ON records (scope)",
     "CREATE INDEX IF NOT EXISTS records_external_id ON records (external_id)",
-    # what the search filters its candidates on, read from the index alone (docs/adr/0013)
+    # what the search filters its candidates on, the team's policy column among them, read from
+    # the index alone (docs/adr/0013)
     """CREATE INDEX IF NOT EXISTS records_view ON records (id)
-        INCLUDE (scope, kind, archived_at, done_at, source)""",
+        INCLUDE (scope, kind, archived_at, done_at, source, private)""",
     """CREATE TABLE IF NOT EXISTS events (
         id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         record_id integer NOT NULL REFERENCES records (id) ON DELETE CASCADE ON UPDATE CASCADE,
@@ -284,30 +293,54 @@ TABLES = (
     "CREATE INDEX IF NOT EXISTS links_b ON links (b, type)",
     # the search index, kept by the trigger below: one row per (term, field, record) with the
     # term's count and the field's length in terms, and one per (record, field) with the length
-    # alone (the per-field record count and average length come from it). `personal` copies the
-    # record's scope for the team's policy: a column test per row, where a look-up of the record
-    # per posting made a reader's search a hundred times slower.
+    # alone (the per-field record count and average length come from it). `private` copies the
+    # record's for the team's policy: a column test per row, where a look-up of the record per
+    # posting made a reader's search a hundred times slower.
     """CREATE TABLE IF NOT EXISTS postings (
         term text NOT NULL,
         field text NOT NULL,
         record_id integer NOT NULL REFERENCES records (id) ON DELETE CASCADE ON UPDATE CASCADE,
         tf integer NOT NULL,
         dl integer NOT NULL,
-        personal boolean NOT NULL,
+        private boolean NOT NULL,
         -- the search reads tf, dl and the policy's column from the index alone
-        PRIMARY KEY (term, field, record_id) INCLUDE (tf, dl, personal)
+        PRIMARY KEY (term, field, record_id) INCLUDE (tf, dl, private)
     )""",
     "CREATE INDEX IF NOT EXISTS postings_record ON postings (record_id)",
     """CREATE TABLE IF NOT EXISTS field_lengths (
         record_id integer NOT NULL REFERENCES records (id) ON DELETE CASCADE ON UPDATE CASCADE,
         field text NOT NULL,
         dl integer NOT NULL,
-        personal boolean NOT NULL,
+        private boolean NOT NULL,
         PRIMARY KEY (record_id, field)
     )""",
     "CREATE TABLE IF NOT EXISTS meta (name text PRIMARY KEY, props jsonb NOT NULL DEFAULT '{}')",
     "CREATE TABLE IF NOT EXISTS counters (name text PRIMARY KEY, value integer NOT NULL)",
+    # the project scopes the owner hides from the team (kb scope private); `personal` is private
+    # without a row. The team has no grant on it: it learns neither the names nor how many.
+    """CREATE TABLE IF NOT EXISTS private_scopes (
+        scope text PRIMARY KEY CHECK (scope NOT IN ('', 'global', 'personal')),
+        since timestamptz NOT NULL DEFAULT now()
+    )""",
 )
+
+# A version-1 database to version 2, run before TABLES (whose records_view then comes back with
+# the policy's column): the private column, the index's `personal` renamed. records_private
+# writes the column afterwards (rederive_private). Each step is safe to run twice.
+RENAME_PERSONAL = """DO $u$ BEGIN
+    IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
+               AND table_name = '{table}' AND column_name = 'personal') THEN
+        ALTER TABLE {table} RENAME COLUMN personal TO private;
+    END IF;
+END $u$"""
+UPGRADES: dict[int, tuple[str, ...]] = {
+    2: (
+        "ALTER TABLE records ADD COLUMN IF NOT EXISTS private boolean NOT NULL DEFAULT false",
+        RENAME_PERSONAL.format(table="postings"),
+        RENAME_PERSONAL.format(table="field_lengths"),
+        "DROP INDEX IF EXISTS records_view",
+    ),
+}
 
 # The tokenizer, the same pattern as TOKEN. The database's collation is the builtin C.UTF-8
 # (kb admin add-user), so lower() and \w follow Unicode, as Python's do.
@@ -317,6 +350,35 @@ FUNCTIONS = (
         SELECT m[1] FROM regexp_matches(lower(coalesce(txt, '')), $re$\w+(?:[.'’:]\w+)*$re$, 'g')
             AS m
     $f$""",  # noqa: RUF001 - U+2019 is part of the pattern
+    # a record's private flag follows its scope on every write, a raw one included, and cannot
+    # be set by hand: an UPDATE of private alone writes it again from the scope
+    """CREATE OR REPLACE FUNCTION kb_record_private() RETURNS trigger LANGUAGE plpgsql AS $f$
+    BEGIN
+        NEW.private := NEW.scope = 'personal'
+            OR EXISTS (SELECT 1 FROM private_scopes p WHERE p.scope = NEW.scope);
+        RETURN NEW;
+    END
+    $f$""",
+    """CREATE OR REPLACE TRIGGER records_private BEFORE INSERT OR UPDATE OF scope, private
+        ON records FOR EACH ROW EXECUTE FUNCTION kb_record_private()""",
+    # and a change of private_scopes, a raw one included, writes the flag of that scope's
+    # records in the same statement (`SET scope = scope` names the column records_private and
+    # the index watch; the value stays)
+    """CREATE OR REPLACE FUNCTION kb_private_scopes_changed() RETURNS trigger
+    LANGUAGE plpgsql AS $f$
+    BEGIN
+        IF TG_OP <> 'INSERT' THEN
+            UPDATE records SET scope = scope WHERE scope = OLD.scope;
+        END IF;
+        IF TG_OP <> 'DELETE' THEN
+            UPDATE records SET scope = scope WHERE scope = NEW.scope;
+        END IF;
+        RETURN NULL;
+    END
+    $f$""",
+    """CREATE OR REPLACE TRIGGER private_scopes_changed
+        AFTER INSERT OR DELETE OR UPDATE OF scope ON private_scopes
+        FOR EACH ROW EXECUTE FUNCTION kb_private_scopes_changed()""",
     """CREATE OR REPLACE FUNCTION kb_index_record() RETURNS trigger LANGUAGE plpgsql AS $f$
     BEGIN
         DELETE FROM postings WHERE record_id = NEW.id;
@@ -329,37 +391,43 @@ FUNCTIONS = (
         ), lengths AS (
             SELECT field, count(*) AS dl FROM terms GROUP BY field
         ), stored AS (
-            INSERT INTO field_lengths (record_id, field, dl, personal)
-            SELECT NEW.id, field, dl, NEW.scope = 'personal' FROM lengths
+            INSERT INTO field_lengths (record_id, field, dl, private)
+            SELECT NEW.id, field, dl, NEW.private FROM lengths
         )
-        INSERT INTO postings (term, field, record_id, tf, dl, personal)
-        SELECT t.term, t.field, NEW.id, count(*), l.dl, NEW.scope = 'personal'
+        INSERT INTO postings (term, field, record_id, tf, dl, private)
+        SELECT t.term, t.field, NEW.id, count(*), l.dl, NEW.private
         FROM terms t JOIN lengths l USING (field) GROUP BY t.field, t.term, l.dl;
         RETURN NULL;
     END
     $f$""",
     """CREATE OR REPLACE TRIGGER records_index_insert AFTER INSERT ON records
         FOR EACH ROW EXECUTE FUNCTION kb_index_record()""",
+    # `scope` stays in the column list: a column trigger never sees what a BEFORE trigger wrote
+    # (records_private's flag), only the columns the UPDATE names; WHEN sees the final row
     """CREATE OR REPLACE TRIGGER records_index_update
-        AFTER UPDATE OF id, scope, title, summary, body, brief ON records FOR EACH ROW
-        WHEN (OLD.id IS DISTINCT FROM NEW.id OR OLD.scope IS DISTINCT FROM NEW.scope
+        AFTER UPDATE OF id, scope, private, title, summary, body, brief ON records FOR EACH ROW
+        WHEN (OLD.id IS DISTINCT FROM NEW.id OR OLD.private IS DISTINCT FROM NEW.private
               OR OLD.title IS DISTINCT FROM NEW.title OR OLD.summary IS DISTINCT FROM NEW.summary
               OR OLD.body IS DISTINCT FROM NEW.body OR OLD.brief IS DISTINCT FROM NEW.brief)
         EXECUTE FUNCTION kb_index_record()""",
 )
 
-# what kb_team reads: a row whose record is personal is never one of them (docs/adr/0013). An
-# event or a link looks its records up (they are read a record at a time); the search index
-# carries the record's scope as `personal`, kept by the trigger that writes it.
-VISIBLE = "EXISTS (SELECT 1 FROM records r WHERE r.id = {col} AND r.scope <> 'personal')"
+# what kb_team reads: a row whose record is private is never one of them (docs/adr/0013, 0014).
+# An event or a link looks its records up (they are read a record at a time); the search index
+# carries the record's flag, kept by the trigger that writes it.
+VISIBLE = "EXISTS (SELECT 1 FROM records r WHERE r.id = {col} AND NOT r.private)"
 POLICIES = {
-    "records": "scope <> 'personal'",
+    "records": "NOT private",
     "events": VISIBLE.format(col="events.record_id"),
     "links": f"{VISIBLE.format(col='links.a')} AND {VISIBLE.format(col='links.b')}",
-    "postings": "NOT personal",
-    "field_lengths": "NOT personal",
+    "postings": "NOT private",
+    "field_lengths": "NOT private",
 }
 POLICY_NAME = "team_read"
+# a record whose flag is not what its scope says: none after any write, so a bootstrap and a
+# change of private_scopes write exactly the records of the scopes that changed
+STALE = """private IS DISTINCT FROM (scope = 'personal'
+    OR EXISTS (SELECT 1 FROM private_scopes p WHERE p.scope = records.scope))"""
 
 
 def role_exists(tx: Tx, name: str) -> bool:
@@ -374,8 +442,14 @@ def bootstrap_schema(conn: psycopg.Connection[Any]) -> list[str]:
     with transaction(conn) as tx:
         # one bootstrap at a time: two kb-setup runs must not race on CREATE ... IF NOT EXISTS
         tx.exec("SELECT pg_advisory_xact_lock(hashtext('kb_bootstrap'))")
+        stored = stored_version(tx)
+        if stored is not None:
+            for version in range(stored + 1, SCHEMA_VERSION + 1):
+                for statement in UPGRADES.get(version, ()):
+                    tx.exec(statement)
         for statement in (*TABLES, *FUNCTIONS):
             tx.exec(statement)
+        rederive_private(tx)
         for table in DERIVED_TABLES:
             tx.exec(
                 sql.SQL("ALTER TABLE {} ENABLE ROW LEVEL SECURITY").format(sql.Identifier(table))
@@ -411,15 +485,68 @@ def bootstrap_schema(conn: psycopg.Connection[Any]) -> list[str]:
     return notes
 
 
+def stored_version(tx: Tx) -> int | None:
+    """The schema version the database holds; None for a database without kb's tables."""
+    if tx.value("SELECT to_regclass('public.meta')") is None:
+        return None
+    version = (get_meta(tx, "schema") or {}).get("version")
+    return int(version) if version is not None else None
+
+
 def schema_present(tx: Tx) -> bool:
     """True when every table exists and the schema is the version this kb writes."""
     found = {
         row["tablename"]
         for row in tx.all("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
     }
-    if not {*DERIVED_TABLES, "meta", "counters"} <= found:
+    if not {*DERIVED_TABLES, *OWNER_TABLES} <= found:
         return False
     return (get_meta(tx, "schema") or {}).get("version") == SCHEMA_VERSION
+
+
+# --- private scopes ---------------------------------------------------------------------
+
+
+def rederive_private(tx: Tx, scope: str | None = None) -> int:
+    """Write the private flag of every record (of *scope*, when named) whose flag is not what
+    its scope says; records_private computes it and the index follows. The records written."""
+    # `SET scope = scope` names the column both triggers watch; the value stays
+    return tx.exec(
+        sql.SQL(
+            "UPDATE records SET scope = scope "
+            "WHERE (%(s)s::text IS NULL OR scope = %(s)s) AND {stale}"
+        ).format(stale=sql.SQL(STALE)),
+        {"s": scope},
+    )
+
+
+def private_scopes(tx: Tx) -> dict[str, dt.datetime]:
+    """The project scopes made private, each with when; ``personal`` is private without a row."""
+    return {
+        row["scope"]: row["since"]
+        for row in tx.all("SELECT scope, since FROM private_scopes ORDER BY scope")
+    }
+
+
+def set_private(tx: Tx, scope: str, private: bool) -> tuple[bool, int]:
+    """Make the project scope *scope* private, or shared again: whether that changed anything,
+    and how many of its records were hidden from the team or shown to it."""
+    if scope in ("", "global", PERSONAL):
+        raise DbError(
+            f"scope {scope!r} cannot change: personal is always private, global always shared"
+        )
+    if private:
+        changed = tx.exec(
+            "INSERT INTO private_scopes (scope) VALUES (%(s)s) ON CONFLICT DO NOTHING",
+            {"s": scope},
+        )
+    else:
+        changed = tx.exec("DELETE FROM private_scopes WHERE scope = %(s)s", {"s": scope})
+    if not changed:
+        # nothing to change; a flag that disagrees with the scope all the same is set right
+        return False, rederive_private(tx, scope)
+    # private_scopes_changed has written the flag of every record of the scope
+    return True, tx.value("SELECT count(*) FROM records WHERE scope = %(s)s", {"s": scope})
 
 
 def next_id(tx: Tx) -> int:

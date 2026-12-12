@@ -1,5 +1,6 @@
 """The team server: every developer reads the others' kb and writes only their own, and nobody
-but the owner sees a personal record or anything derived from one (docs/adr/0013).
+but the owner sees a private record (personal, or of a scope made private) or anything derived
+from one (docs/adr/0013, 0014).
 
 `mark` is the CLI's user (kb_env); `ivan` reads mark's database through kb_team.
 """
@@ -21,12 +22,13 @@ WRITES = {
     "VALUES (999, 'note', 'proj', 'x', now(), now())",
     "events": "INSERT INTO events (record_id, kind, at) VALUES ({rid}, 'edited', now())",
     "links": "INSERT INTO links (a, type, b) VALUES ({rid}, 'RELATED', {other})",
-    "postings": "INSERT INTO postings (term, field, record_id, tf, dl, personal) "
+    "postings": "INSERT INTO postings (term, field, record_id, tf, dl, private) "
     "VALUES ('x', 'title', {rid}, 1, 1, false)",
-    "field_lengths": "INSERT INTO field_lengths (record_id, field, dl, personal) "
+    "field_lengths": "INSERT INTO field_lengths (record_id, field, dl, private) "
     "VALUES ({rid}, 'x', 1, false)",
     "meta": "INSERT INTO meta (name) VALUES ('x')",
     "counters": "UPDATE counters SET value = value + 1",
+    "private_scopes": "DELETE FROM private_scopes",
 }
 
 
@@ -132,14 +134,19 @@ def test_a_reader_sees_no_row_derived_from_a_personal_record_in_any_table(kb_env
         )
         assert count("SELECT count(*) FROM links") == 1  # proj RELATED global
         # the tables that are no record's are not the team's at all
-        for table in ("meta", "counters"):
+        for table in db.OWNER_TABLES:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 conn.execute(f"SELECT * FROM {table}")
 
 
-def test_a_record_moved_into_or_out_of_personal_is_hidden_or_shown_whole(kb_env, mark_kb) -> None:
-    """The search index follows a record's scope: a record made personal leaves the team's
-    postings with every word, one made shared again comes back."""
+@pytest.mark.parametrize("hidden", ["personal", "secret"])
+def test_a_record_moved_into_or_out_of_a_private_scope_is_hidden_or_shown_whole(
+    kb_env, mark_kb, hidden: str
+) -> None:
+    """The search index follows a record's scope: a record moved into personal or into a
+    private project scope (even by raw SQL) leaves the team's postings with every word, one
+    moved back comes back."""
+    kb_env.sql("INSERT INTO private_scopes (scope) VALUES ('secret')")
     proj = mark_kb["proj"]
 
     def seen() -> tuple[int, int, int]:
@@ -155,7 +162,7 @@ def test_a_record_moved_into_or_out_of_personal_is_hidden_or_shown_whole(kb_env,
 
     before = seen()
     assert before[0] == 1 and before[1] > 0 and before[2] > 0
-    kb_env.sql("UPDATE records SET scope = 'personal' WHERE id = %(i)s", i=proj)
+    kb_env.sql("UPDATE records SET scope = %(s)s WHERE id = %(i)s", s=hidden, i=proj)
     assert seen() == (0, 0, 0)
     kb_env.sql("UPDATE records SET scope = 'proj' WHERE id = %(i)s", i=proj)
     assert seen() == before
@@ -283,7 +290,7 @@ def test_a_personal_record_never_merges_into_a_shared_one(kb_env, mark_kb) -> No
     """A merge moves events (old bodies among them) and links: personal into shared would hand
     the team the personal history, so kb refuses it, and kb consolidate never proposes it."""
     refused = kb("merge", str(mark_kb["personal"]), str(mark_kb["global"]), code=1).output
-    assert "a personal record and a shared one do not merge" in refused
+    assert "a private record and a shared one do not merge" in refused
     assert kb("merge", str(mark_kb["global"]), str(mark_kb["personal"]), code=1).exit_code == 1
     assert (
         kb_env.value(
@@ -306,6 +313,154 @@ def test_a_personal_record_never_merges_into_a_shared_one(kb_env, mark_kb) -> No
     proposals = kb_json("consolidate")["proposals"]
     merged = [{r["id"] for r in p["records"]} for p in proposals if p["action"] == "merge"]
     assert not any({mark_kb["personal"], twin} <= group for group in merged)
+
+
+def test_a_record_of_a_private_scope_never_merges_into_a_shared_one(kb_env, mark_kb) -> None:
+    """The rule is the personal one's, for every private record: kb merge refuses, kb
+    consolidate proposes no such merge, and two private records still merge."""
+    kb_json("scope", "private", "proj")
+    refused = kb("merge", str(mark_kb["proj"]), str(mark_kb["global"]), code=1).output
+    assert "a private record and a shared one do not merge" in refused
+    twin = kb_json(
+        "add",
+        "Quarterly zebra report",
+        "--kind",
+        "note",
+        "--scope",
+        "global",
+        "--summary",
+        "the zebra numbers",
+        "--distinct",
+    )["id"]
+    proposals = kb_json("consolidate")["proposals"]
+    merged = [{r["id"] for r in p["records"]} for p in proposals if p["action"] == "merge"]
+    assert not any({mark_kb["proj"], twin} <= group for group in merged)
+    kept = kb_json("merge", str(mark_kb["personal"]), str(mark_kb["proj"]))["keep"]
+    assert kept["id"] == mark_kb["proj"]
+
+
+def scope_rows(kb_env, ids: list[int]) -> dict[str, int]:
+    """What ivan reads of the records *ids*: their rows, events, links, postings, lengths, and
+    the postings of the word only the project record holds."""
+    queries = {
+        "records": "SELECT count(*) AS n FROM records WHERE id = ANY(%(i)s)",
+        "events": "SELECT count(*) AS n FROM events WHERE record_id = ANY(%(i)s)",
+        "links": "SELECT count(*) AS n FROM links WHERE a = ANY(%(i)s) OR b = ANY(%(i)s)",
+        "postings": "SELECT count(*) AS n FROM postings WHERE record_id = ANY(%(i)s)",
+        "field_lengths": "SELECT count(*) AS n FROM field_lengths WHERE record_id = ANY(%(i)s)",
+        "its own word": "SELECT count(*) AS n FROM postings WHERE term = 'quarterly'",
+    }
+    with reader(kb_env) as conn:
+        return {name: conn.execute(q, {"i": ids}).fetchone()["n"] for name, q in queries.items()}
+
+
+def test_a_private_scope_is_hidden_from_the_team_in_every_table_until_shared(
+    kb_env, mark_kb
+) -> None:
+    """kb scope private hides a project scope as personal is hidden: its records, their events,
+    every link with an end in it, every posting and length; the owner keeps all of it, and kb
+    scope share brings every row back."""
+    ids = [r["id"] for r in kb_env.sql("SELECT id FROM records WHERE scope = 'proj'")]
+    before = scope_rows(kb_env, ids)
+    assert all(before.values()), before
+    assert kb_json("scope", "private", "proj") == {
+        "action": "private",
+        "name": "proj",
+        "records": len(ids),
+    }
+    assert scope_rows(kb_env, ids) == dict.fromkeys(before, 0)
+    assert kb_json("show", str(mark_kb["proj"]))["private"] is True
+    assert kb_json("search", "quarterly", "--scope", "proj")["hits"][0]["id"] == mark_kb["proj"]
+    assert kb("scope", "private", "proj").output == "scope proj is already private\n"
+    shown = kb_json("scope", "share", "proj")
+    assert shown == {"action": "shared", "name": "proj", "records": len(ids)}
+    assert scope_rows(kb_env, ids) == before
+    assert kb("scope", "share", "proj").output == "scope proj is not private\n"
+
+
+def test_the_team_learns_no_private_scope_s_name(kb_env, mark_kb) -> None:
+    """Which scopes are private is the owner's table, granted to nobody; no policy, function or
+    statistic the team can read names one."""
+    kb_json("scope", "private", "proj")
+    kb_env.sql("ANALYZE records")
+    assert kb_env.value("SELECT count(*) FROM pg_stats WHERE tablename = 'records'") > 0
+    with reader(kb_env) as conn:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("SELECT * FROM private_scopes")
+        quals = [
+            r["qual"]
+            for r in conn.execute("SELECT qual FROM pg_policies WHERE policyname = 'team_read'")
+        ]
+        assert len(quals) == len(db.DERIVED_TABLES)
+        assert not any("proj" in q for q in quals)
+        source = conn.execute(
+            "SELECT string_agg(prosrc, ' ') AS s FROM pg_proc WHERE proname LIKE 'kb\\_%'"
+        ).fetchone()["s"]
+        assert "private_scopes" in source and "proj" not in source
+        # PostgreSQL hides a table's statistics from a role its row-level security applies to
+        stats = "SELECT count(*) AS n FROM pg_stats WHERE tablename = 'records'"
+        assert conn.execute(stats).fetchone()["n"] == 0
+        scopes = conn.execute("SELECT DISTINCT scope FROM records ORDER BY scope").fetchall()
+        assert [r["scope"] for r in scopes] == ["global"]
+
+
+def test_a_record_s_private_flag_follows_its_scope_and_nothing_else(kb_env, mark_kb) -> None:
+    """The flag is the database's: a raw write of it is written again from the scope, a raw
+    change of private_scopes rewrites it at once, and a record added to a private scope is
+    private from its insert, its words never indexed for the team."""
+    proj = mark_kb["proj"]
+
+    def flag(rid: int) -> bool:
+        return kb_env.value("SELECT private FROM records WHERE id = %(i)s", i=rid)
+
+    kb_env.sql("UPDATE records SET private = true WHERE id = %(i)s", i=proj)
+    assert flag(proj) is False
+    kb_env.sql("INSERT INTO private_scopes (scope) VALUES ('proj')")
+    assert flag(proj) is True
+    assert scope_rows(kb_env, [proj])["postings"] == 0
+    kb_env.sql("DELETE FROM private_scopes")
+    assert flag(proj) is False
+    assert scope_rows(kb_env, [proj])["postings"] > 0
+    kb_json("scope", "private", "proj")
+    kb_env.sql("UPDATE records SET private = false WHERE id = %(i)s", i=proj)
+    assert flag(proj) is True
+    new = kb_json("add", "Another quarterly line", "--kind", "note", "--scope", "proj")["id"]
+    assert flag(new) is True
+    with reader(kb_env) as conn:
+        found = conn.execute(
+            "SELECT count(*) AS n FROM postings WHERE record_id = %(i)s", {"i": new}
+        ).fetchone()
+    assert found["n"] == 0
+    assert kb_env.value("SELECT count(*) FROM postings WHERE record_id = %(i)s", i=new) > 0
+
+
+def test_scope_private_refuses_global_personal_and_a_scope_nobody_knows(kb_env) -> None:
+    for name in ("global", "personal"):
+        assert "cannot change" in kb("scope", "private", name, code=2).output
+        assert "cannot change" in kb("scope", "share", name, code=2).output
+    unknown = kb("scope", "private", "nowhere", code=2).output
+    assert "scope 'nowhere' is not in [scopes] and holds no record" in unknown
+    # a scope of records this machine has no [scopes] line for is still the owner's to hide
+    kb_env.sql(
+        "INSERT INTO records (id, kind, scope, title, created_at, updated_at) "
+        "VALUES (900, 'note', 'elsewhere', 'from another machine', now(), now())"
+    )
+    assert kb_json("scope", "private", "elsewhere")["records"] == 1
+
+
+def test_scope_add_private_and_scope_list(kb_env, tmp_path: Path) -> None:
+    side = tmp_path / "side"
+    side.mkdir()
+    added = kb_json("scope", "add", "side", str(side), "--private")
+    assert (added["action"], added["private"]) == ("added", True)
+    assert kb_env.value("SELECT scope FROM private_scopes") == "side"
+    rows = {r["name"]: r["private"] for r in kb_json("scope", "list")["scopes"]}
+    assert rows == {"proj": False, "side": True}
+    lines = kb("scope", "list").output.splitlines()
+    assert [line.endswith("(private)") for line in lines] == [False, True]
+    # re-running is safe, and the scope stays private
+    assert kb_json("scope", "add", "side", str(side), "--private")["action"] == "exists"
+    assert kb_env.value("SELECT count(*) FROM private_scopes") == 1
 
 
 def test_team_search_merges_every_kb_by_reciprocal_rank(kb_env, mark_kb, monkeypatch) -> None:
