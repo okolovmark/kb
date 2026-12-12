@@ -364,16 +364,32 @@ that one. Every other one they read: `--user HANDLE` on `show`, `search`, `links
 `context` and `query`, or `HANDLE:REF` for the record (`kb show ivan:369`, `kb links ivan:369`),
 which prints the other kb's ids the same way (`[ivan:412]`). A write never reaches another kb:
 `kb append ivan:369 …` is refused (`no record ivan:369 in your kb: …`), and so is `kb link` to one;
-the database refuses raw SQL the same way. In your own kb, `kb merge` keeps personal and shared
-apart: a personal record merges into a personal one only, or its history would reach the team. A glossary key starts with a scope, never a handle
+the database refuses raw SQL the same way. In your own kb, `kb merge` keeps private and shared
+apart: a private record (personal, or of a private scope) merges into a private one only, or its
+history would reach the team. A glossary key starts with a scope, never a handle
 (`proj:term:Quotation` is yours).
 
 In another developer's kb you see their project and global records, every scope of them unless
-`--scope` says; their personal records are not there for you at all: not the records, not their
-events, not a link to or from one, not a word of them in the search, whose statistics are counted
-without them. A link from one of their records to a personal one is no link to you (no `hidden`
-line). The rule is the database's, row-level security, not kb's:
-[adr/0013](adr/0013-one-postgresql-server-a-database-per-developer.md).
+`--scope` says; their private records, personal and of the projects they made private, are not
+there for you at all: not the records, not their events, not a link to or from one, not a word of
+them in the search, whose statistics are counted without them, not even which scopes are private.
+A link from one of their records to a private one is no link to you (no `hidden` line). The rule is
+the database's, row-level security, not kb's:
+[adr/0013](adr/0013-one-postgresql-server-a-database-per-developer.md),
+[adr/0014](adr/0014-a-project-scope-can-be-private.md).
+
+### Private projects
+
+`kb scope private NAME` hides a project scope of yours from the team: its records, their events,
+every link with an end in it, its search index, and the name itself. `kb scope share NAME` shows it
+again, every record with its whole history. `kb scope add NAME PATH --private` registers a scope
+hidden from the start. A new scope is shared unless said; `global` is always shared and `personal`
+always private. Nothing else changes for you: the project's directory, sources, sessions and view
+work as before, and `kb scope list` marks it `(private)`.
+
+The database keeps the list (`private_scopes`, yours alone) and writes every record's `private`
+flag from its scope, a raw write included; the team's policies test the flag. Privacy is per
+scope: a record you write to `global` from a private project's session is shared.
 
 `kb search --team QUERY` asks your kb and every other one you may read and merges them by
 reciprocal rank: every kb's first hit, then every kb's second, yours first among equals. A line is
@@ -387,11 +403,12 @@ What `kb query` reads and writes ([configuration.md](configuration.md#raw-sql));
 
 | Table | Rows |
 | --- | --- |
-| `records` | one per record: the columns of [Records](#records) and of each kind (`sched`, `due`, `window_rrule`, `anchor`, `days`, `repeat`, `snoozed_until`, `skips`, `backlog`, `escalation`; `state`, `accepted_on`, `task_keys`, `synced_tags`; `session_id`, `opened_at`, `closed_at`, `reason`, `no_summary`, `title_hint`; …), `tags` a `text[]` |
+| `records` | one per record: the columns of [Records](#records) and of each kind (`sched`, `due`, `window_rrule`, `anchor`, `days`, `repeat`, `snoozed_until`, `skips`, `backlog`, `escalation`; `state`, `accepted_on`, `task_keys`, `synced_tags`; `session_id`, `opened_at`, `closed_at`, `reason`, `no_summary`, `title_hint`; …), `tags` a `text[]`, `private` (hidden from the team: written by a trigger from the scope, never by hand) |
 | `events` | one per event: `record_id`, `kind`, `at`, `note`, `payload` (JSON text: `payload::jsonb`), `session`, `skip_window` (a skip's window, one skip per window) |
 | `links` | one per relationship: `a`, `type`, `b` (`kb link A TYPE B`), `created_at`, `origin` |
-| `postings`, `field_lengths` | the search index: a term's count per record and field, each field's length; written by a trigger from the record's text, so a raw `UPDATE` is indexed as it commits |
+| `postings`, `field_lengths` | the search index: a term's count per record and field, each field's length, the record's `private`; written by a trigger from the record's text, so a raw `UPDATE` is indexed as it commits |
 | `meta`, `counters` | the syncs' state and the id counter; not the team's to read |
+| `private_scopes` | one per project scope you made private (`scope`, `since`); not the team's to read |
 
 ```sql
 SELECT r.id, r.title FROM links l JOIN records r ON r.id = l.b

@@ -37,10 +37,10 @@ own, and the database lets nobody else write it.
   dismiss it.
 - **Scopes keep work and life apart.** A personal record never appears in a project session, and a
   command reaching across scopes refuses by name instead of leaking the title. On the server, no
-  other developer sees it at all.
+  other developer sees it at all, nor a project you made private (`kb scope private NAME`).
 - **The team's kbs, read-only.** `kb show ivan:369`, `kb search --user ivan …`, or
   `kb search --team …` across everyone's. The database enforces it: a role per developer, and
-  row-level security hiding the personal records from the rest.
+  row-level security hiding the personal records and the private projects from the rest.
 - **Sessions are records too.** What you did, what it touched and what it opened form one subgraph.
 - **Context by area.** Records carry area tags from a vocabulary the project keeps in its own repo;
   `kb context <task>` lists what is known about those areas, and the rules for the kind of work
@@ -146,7 +146,8 @@ areas before the work starts.
 
 A **scope** is `global`, `personal`, or the name of a project directory you configured. What you see
 depends on where you stand: inside a project you see that project plus `global`, and `--scope
-personal` is how you look at the rest.
+personal` is how you look at the rest. The team reads every scope of yours but `personal` and the
+projects you made private.
 
 **Events** are rows of their own, so a record carries its own history: every edit, completion, skip,
 snooze and sync, each one stamped with the session that wrote it.

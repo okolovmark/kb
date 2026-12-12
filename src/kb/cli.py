@@ -356,12 +356,16 @@ def scope_group() -> None:
 @click.argument("name")
 @click.argument("path", default=".")
 @click.option("--force", is_flag=True, help="Point an existing NAME at PATH instead.")
+@click.option(
+    "--private", "private", is_flag=True, help="Hide NAME from the team too (kb scope private)."
+)
 @pass_app
-def scope_add(app: App, name: str, path: str, force: bool) -> None:
+def scope_add(app: App, name: str, path: str, force: bool, private: bool) -> None:
     """Insert or rewrite one line of [scopes]; every other line of the file stays as it is.
 
     Exit 0 when added or already there, 6 when NAME points elsewhere (without --force) or
-    PATH already belongs to another scope.
+    PATH already belongs to another scope. --private marks NAME private in the database first:
+    with the server out of reach nothing is written, so no scope is registered unhidden.
     """
     file = config_path(app.home)
     target = scopes.normalise(path, app.home, Path.cwd())
@@ -372,6 +376,10 @@ def scope_add(app: App, name: str, path: str, force: bool) -> None:
         raise ScopeTakenError(str(exc)) from exc
     except scopes.ScopeNameError as exc:
         raise click.UsageError(str(exc)) from exc
+    hidden: int | None = None
+    if private:
+        with cli_errors():
+            _, hidden = app.write(lambda tx: db.set_private(tx, outcome.name, True))
     if outcome.action != "exists":
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text)
@@ -379,11 +387,82 @@ def scope_add(app: App, name: str, path: str, force: bool) -> None:
         app._cfg = None
         load(path=file, home=app.home)  # a bad write fails here, loudly, not in the next command
     words = {"added": "added", "updated": "now points at", "exists": "already"}
-    app.emit(
-        {"action": outcome.action, "name": outcome.name, "path": outcome.path, "file": str(file)},
+    line = (
         f"scope {outcome.name} {words[outcome.action]} {outcome.path}"
         if outcome.action != "added"
-        else f"scope {outcome.name} added: {outcome.path} ({file})",
+        else f"scope {outcome.name} added: {outcome.path} ({file})"
+    )
+    data: dict[str, Any] = {
+        "action": outcome.action,
+        "name": outcome.name,
+        "path": outcome.path,
+        "file": str(file),
+    }
+    if private:
+        data["private"] = True
+        line += f"\n{private_line(outcome.name, hidden or 0)}"
+    app.emit(data, line)
+
+
+def private_line(name: str, hidden: int) -> str:
+    """What ``kb scope private`` says of NAME once it is private."""
+    return f"scope {name} is private: the team sees none of it ({hidden} records hidden now)"
+
+
+def check_privacy_scope(app: App, name: str) -> None:
+    """NAME must be a project scope this machine knows: in [scopes], or the scope of a record
+    of yours. global and personal never change."""
+    if name in ("global", db.PERSONAL):
+        raise click.UsageError(
+            f"scope {name!r} cannot change: personal is always private, global always shared"
+        )
+    if name in app.cfg.scopes:
+        return
+    with cli_errors():
+        found = app.read(
+            lambda tx: tx.value("SELECT 1 FROM records WHERE scope = %(s)s LIMIT 1", {"s": name})
+        )
+    if found is None:
+        raise click.UsageError(f"scope {name!r} is not in [scopes] and holds no record")
+
+
+@scope_group.command(
+    "private",
+    help="Hide scope NAME from the team: its records, their events, links and search index, "
+    "and the name itself; safe to re-run.",
+)
+@click.argument("name")
+@pass_app
+def scope_private(app: App, name: str) -> None:
+    """Add NAME to private_scopes in your database; its records' flag follows at once."""
+    check_privacy_scope(app, name)
+    with cli_errors():
+        changed, hidden = app.write(lambda tx: db.set_private(tx, name, True))
+    app.emit(
+        {"action": "private" if changed else "exists", "name": name, "records": hidden},
+        private_line(name, hidden) if changed else f"scope {name} is already private",
+    )
+
+
+@scope_group.command(
+    "share",
+    help="Show scope NAME to the team again, every record with its whole history; safe to re-run.",
+)
+@click.argument("name")
+@pass_app
+def scope_share(app: App, name: str) -> None:
+    """Take NAME out of private_scopes in your database; its records' flag follows at once."""
+    if name in ("global", db.PERSONAL):
+        raise click.UsageError(
+            f"scope {name!r} cannot change: personal is always private, global always shared"
+        )
+    with cli_errors():
+        changed, shown = app.write(lambda tx: db.set_private(tx, name, False))
+    app.emit(
+        {"action": "shared" if changed else "exists", "name": name, "records": shown},
+        f"scope {name} is shared: the team reads its {shown} records again"
+        if changed
+        else f"scope {name} is not private",
     )
 
 
@@ -496,18 +575,38 @@ def _write_loading(app: App, file: Path, text: str) -> None:
     app._cfg = None
 
 
-@scope_group.command("list", help="Every scope in [scopes]: name, path, whether it exists.")
+@scope_group.command(
+    "list",
+    help="Every scope in [scopes]: name, path, whether it exists, whether it is private.",
+)
 @pass_app
 def scope_list(app: App) -> None:
-    """One line per scope; a missing directory is marked."""
+    """One line per scope; a missing directory and a private scope are marked. Which scopes
+    are private is your database's: with the server out of reach the list says it does not
+    know (``private`` null under --json)."""
+    try:
+        with app.connect() as conn, db.transaction(conn, read_only=True) as tx:
+            hidden: set[str] | None = set(db.private_scopes(tx))
+    except DB_ERRORS as exc:
+        hidden = None
+        unknown = db.first_line(exc) if isinstance(exc, psycopg.Error) else str(exc)
     rows = [
-        {"name": name, "path": scopes.display(path, app.home), "exists": path.exists()}
+        {
+            "name": name,
+            "path": scopes.display(path, app.home),
+            "exists": path.exists(),
+            "private": None if hidden is None else name in hidden,
+        }
         for name, path in app.cfg.scopes.items()
     ]
     width = max((len(r["name"]) for r in rows), default=0)
     text = "\n".join(
-        f"{r['name']:<{width}}  {r['path']}{'' if r['exists'] else '  (missing)'}" for r in rows
+        f"{r['name']:<{width}}  {r['path']}{'' if r['exists'] else '  (missing)'}"
+        f"{'  (private)' if r['private'] else ''}"
+        for r in rows
     )
+    if rows and hidden is None:
+        text += f"\nwhich are private is unknown: {unknown}"
     app.emit({"scopes": rows}, text or "no scopes configured: kb scope add NAME PATH")
 
 
@@ -677,7 +776,7 @@ def scope_option(f: Callable[..., Any]) -> Callable[..., Any]:
 
 def user_option(f: Callable[..., Any]) -> Callable[..., Any]:
     """``--user HANDLE``: read that developer's kb, read only (a ``HANDLE:`` before an id does
-    the same); their personal records are never visible."""
+    the same); their private records (personal, private projects) are never visible."""
 
     @click.option(
         "--user",
@@ -698,7 +797,7 @@ def user_option(f: Callable[..., Any]) -> Callable[..., Any]:
 
 def ref_view(app: App, flag: str | None) -> list[str] | None:
     """The view a record named by REF is looked up in: yours as kb show has always had it, every
-    scope another developer lets you see (their personal one never) unless --scope says."""
+    scope another developer lets you see (their private ones never) unless --scope says."""
     if app.other is None:
         return view_scopes(app.cfg, flag)[0]
     return [flag, "global"] if flag else None

@@ -149,15 +149,28 @@ def test_list_marks_missing_paths(env: tuple[Path, Path]) -> None:
     file.write_text('[scopes]\nacme-erp = "~/projects/acme-erp"\ngone = "~/projects/gone"\n')
     result = run(home, "scope", "list")
     assert result.exit_code == 0, result.output
+    # no server here: which scopes are private is the database's, and unknown without it
     assert result.output.splitlines() == [
         "acme-erp  ~/projects/acme-erp",
         "gone      ~/projects/gone  (missing)",
+        "which are private is unknown: no kb server configured: run kb-setup --host HOST "
+        "--user HANDLE",
     ]
     rows = json.loads(run(home, "--json", "scope", "list").output)["scopes"]
     assert rows == [
-        {"name": "acme-erp", "path": "~/projects/acme-erp", "exists": True},
-        {"name": "gone", "path": "~/projects/gone", "exists": False},
+        {"name": "acme-erp", "path": "~/projects/acme-erp", "exists": True, "private": None},
+        {"name": "gone", "path": "~/projects/gone", "exists": False, "private": None},
     ]
+
+
+def test_add_private_without_a_server_writes_nothing(env: tuple[Path, Path]) -> None:
+    """--private marks the scope in the database first: with no server nothing is registered,
+    so no scope ever exists unhidden."""
+    home, file = env
+    result = run(home, "scope", "add", "shop", "~/projects/shop", "--private")
+    assert result.exit_code == 1, result.output
+    assert "no kb server configured" in result.output
+    assert not file.exists()
 
 
 def test_list_without_scopes(env: tuple[Path, Path]) -> None:

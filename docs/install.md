@@ -32,8 +32,9 @@ no data directory. `--dry-run [--home DIR]` prints what it would write and touch
 | `~/.claude/settings.json` | the kb plugin on `CLAUDE_CODE_PLUGIN_DIRS` (below) |
 
 The server checks everything else: your role may write only your own database, every other
-developer's is read-only to you, and their personal records are not there for you at all
-([adr/0013](adr/0013-one-postgresql-server-a-database-per-developer.md)).
+developer's is read-only to you, and their personal records and private projects are not there
+for you at all ([adr/0013](adr/0013-one-postgresql-server-a-database-per-developer.md),
+[adr/0014](adr/0014-a-project-scope-can-be-private.md)).
 
 ## Claude Code plugin
 

@@ -127,6 +127,9 @@ class Record:
     reason: str | None = None
     no_summary: bool = False
     title_hint: str | None = None
+    # hidden from the team: the scope personal or one made private (docs/adr/0014); the
+    # database writes it from the scope
+    private: bool = False
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> Record:
@@ -261,13 +264,13 @@ def read_only(rec: Record, what: str) -> None:
 
 
 def check_mergeable(dup: Record, keep: Record) -> None:
-    """A personal record merges into a personal one only, and a shared one into a shared one: a
-    merge moves the events (old titles and bodies among them) and the links, and the team reads
-    a shared record's (docs/adr/0013)."""
-    if (dup.scope == "personal") != (keep.scope == "personal"):
+    """A private record (personal, or of a private scope) merges into a private one only, and a
+    shared one into a shared one: a merge moves the events (old titles and bodies among them)
+    and the links, and the team reads a shared record's (docs/adr/0013, 0014)."""
+    if dup.private != keep.private:
         raise RecordError(
-            f"[{dup.id}] is in scope {dup.scope} and [{keep.id}] in {keep.scope}: a personal "
-            "record and a shared one do not merge, the personal history would reach the team; "
+            f"[{dup.id}] is in scope {dup.scope} and [{keep.id}] in {keep.scope}: a private "
+            "record and a shared one do not merge, the private history would reach the team; "
             f"kb append {keep.id} what matters, then kb archive {dup.id}"
         )
 
@@ -532,7 +535,7 @@ def query_terms(text: str) -> list[str]:
 
 # BM25 per field, the field scores summed: Lucene's multi-field query (docs/adr/0013). The
 # statistics (records with the field, their average length, records holding the term) are
-# counted from what the reader may see: every record for the owner, none of the personal ones
+# counted from what the reader may see: every record for the owner, none of the private ones
 # for the team.
 RANKED = """
 WITH q AS (SELECT unnest(%(terms)s::text[]) AS term),

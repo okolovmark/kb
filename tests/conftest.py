@@ -268,8 +268,11 @@ def present(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def reset(conn: psycopg.Connection[Any]) -> None:
-    """Every record, event, link and meta row gone, the counter back at its start."""
-    conn.execute("TRUNCATE records, events, links, postings, field_lengths, meta CASCADE")
+    """Every record, event, link, meta row and private scope gone, the counter back at its
+    start."""
+    conn.execute(
+        "TRUNCATE records, events, links, postings, field_lengths, meta, private_scopes CASCADE"
+    )
     conn.execute(
         "UPDATE counters SET value = %(v)s WHERE name = %(n)s",
         {"v": db.COUNTER_START, "n": db.COUNTER_NAME},
