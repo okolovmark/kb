@@ -5,7 +5,7 @@ of two ways: on its own PostgreSQL on your machine, for you alone, or on a team 
 developer has a database and reads the others'. The team server itself is set up once, by whoever
 runs it: [server.md](server.md). Back to the [README](../README.md).
 
-You need Nix with flakes on a Linux with systemd (Ubuntu, NixOS, any other).
+You need Nix with flakes on a Linux with systemd; kb is developed and tested on Ubuntu.
 
 ## On your own machine
 
