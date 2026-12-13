@@ -30,6 +30,7 @@ from kb import (
     consolidate,
     db,
     glossary,
+    local,
     migrate_neo4j,
     records,
     scopes,
@@ -57,6 +58,7 @@ from kb.config import (
 )
 from kb.db import DbError, Tx
 from kb.runner import Runner, SubprocessRunner, format_process_error
+from kb.setup import write_private
 
 T = TypeVar("T")
 
@@ -171,6 +173,10 @@ class App:
         if handle is None or handle == self.cfg.server.user:
             return
         db.check_handle(handle)
+        if self.cfg.server.local:
+            raise click.ClickException(
+                f"local mode has no team server: only your own kb is here, not {handle}'s"
+            )
         if self.other is not None and self.other != handle:
             raise click.UsageError(f"one kb per command: {self.other} and {handle} named")
         self.other = handle
@@ -267,6 +273,7 @@ def status(app: App) -> None:
         "counter": None,
         "records": None,
         "team": [],
+        "local": server.local,
         "postgres": None,
         "kb": kb_version(),
         "kb_rev": build_rev(),
@@ -290,7 +297,8 @@ def status(app: App) -> None:
         f"schema:       {_schema_line(info)}",
         f"counter:      {info['counter']}",
         f"records:      {info['records']}",
-        f"team:         {', '.join(info['team']) or '-'}",
+        "team:         "
+        + ("- (local mode: no team)" if server.local else ", ".join(info["team"]) or "-"),
         f"postgres:     {info['postgres'] or '-'}",
         f"kb:           {version_text()}",
     ]
@@ -715,6 +723,119 @@ def to_jsonable(value: Any) -> Any:
     return str(value)
 
 
+# --- your password, local PostgreSQL ------------------------------------------------------
+
+
+@main.command(
+    help="A new generated password for your role on the team server, written to your password "
+    "file ([server] password_file, 0600) and never printed; your other machines need that file."
+)
+@pass_app
+def passwd(app: App) -> None:
+    """Change your own password: staged beside the file, set on the server, then moved in."""
+    cfg = app.cfg
+    server = cfg.server
+    if server.local:
+        raise click.ClickException(
+            "local mode has no password: kb's own PostgreSQL lets in only this machine's user"
+        )
+    if not server.host or not server.user:
+        raise click.ClickException(
+            "no kb server configured: run kb-setup --host HOST --user HANDLE"
+        )
+    path = server.password_file
+    staged = path.with_name(path.name + ".new")
+    role = db.role_name(server.user)
+    with cli_errors():
+        if staged.exists() and settle_staged(cfg, path, staged):
+            app.emit(
+                {"role": role, "password_file": str(path), "adopted": True},
+                f"an earlier kb passwd stopped after the server took its password: moved it "
+                f"from {staged} into {path}\n"
+                "your other machines still have the old one: copy this file there, 0600",
+            )
+            return
+        password = admin.new_password()
+        write_private(staged, password + "\n")
+        try:
+            with db.connect(cfg, autocommit=True) as conn:
+                admin.change_own_password(conn, password)
+        except BaseException:
+            # the server may have taken it before the answer was lost: the staged file is
+            # kept unless it is proven useless, and the next kb passwd settles it
+            if not settle_staged(cfg, path, staged, quiet=True):
+                raise
+        else:
+            # the server has the new one now: the file follows, in one rename
+            staged.replace(path)
+        with db.connect(cfg, autocommit=True) as conn:
+            conn.execute("SELECT 1")
+    app.emit(
+        {"role": role, "password_file": str(path)},
+        f"new password for {role}, written to {path} (0600), not printed\n"
+        "your other machines still have the old one: copy this file there, 0600",
+    )
+
+
+def logs_in(cfg: Config, password: str | None) -> bool | None:
+    """Whether *password* opens your database: True, False when the server refuses it, None when
+    the server cannot be asked."""
+    if password is None:
+        return False
+    server = cfg.server
+    params = db.conninfo(
+        server,
+        user=db.role_name(server.user),
+        dbname=db.database_name(server.user),
+        password=password,
+    )
+    try:
+        with psycopg.connect(**params):
+            return True
+    except psycopg.OperationalError as exc:
+        return False if "password authentication failed" in str(exc) else None
+
+
+def settle_staged(cfg: Config, path: Path, staged: Path, *, quiet: bool = False) -> bool:
+    """A staged password from a kb passwd that did not finish: moved in when the server takes it
+    (True), removed when the old file still works, else kept and named (a ClickException).
+    *quiet*: a staged password the server refuses is removed without a word (False)."""
+    if logs_in(cfg, db.read_password(staged)):
+        staged.replace(path)
+        return True
+    old = logs_in(cfg, db.read_password(path))
+    if old:
+        staged.unlink(missing_ok=True)
+        return False
+    if quiet and old is False:
+        staged.unlink(missing_ok=True)
+        return False
+    raise click.ClickException(
+        f"neither {path} nor {staged} (from a kb passwd that did not finish) logs in now; both "
+        "are kept: run kb passwd again when the server answers, or ask the admin for "
+        "kb admin passwd"
+    )
+
+
+@main.command(
+    "postgres",
+    hidden=True,
+    help="Run kb's own PostgreSQL in the foreground (local mode); the user unit "
+    f"{local.UNIT} runs it.",
+)
+@pass_app
+def postgres_cmd(app: App) -> None:
+    paths = local.paths(app.home)
+    try:
+        version = local.major(app.runner)
+        local.serve_check(paths, version)
+    except local.LocalError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        click.get_current_context().exit(local.EXIT_NO_CLUSTER)
+    argv = local.serve_argv(paths, version)
+    os.execvp(argv[0], argv)  # noqa: S606 - PostgreSQL, from KB_PG_BIN
+
+
 # --- backup / restore -------------------------------------------------------------------
 
 
@@ -737,14 +858,38 @@ def backup(app: App) -> None:
 @pass_app
 def restore(app: App, file: Path) -> None:
     """Safety dump, load FILE, put the team's access back; print what was restored."""
+
+    dropped: list[bool] = []
+
+    def drop_policies() -> None:
+        with app.connect() as conn:
+            db.drop_team_policies(conn)
+        dropped.append(True)
+
     with cli_errors():
-        safety = backup_mod.restore(
-            app.runner,
-            app.cfg,
-            file,
-            today=dt.date.today(),
-            report=lambda line: click.echo(line, err=True),
-        )
+        try:
+            safety = backup_mod.restore(
+                app.runner,
+                app.cfg,
+                file,
+                today=dt.date.today(),
+                report=lambda line: click.echo(line, err=True),
+                before_load=drop_policies,
+            )
+        except BaseException:
+            # the policies come back whether the load went through or not (docs/adr/0015);
+            # the load's own error is the one reported
+            if dropped:
+                try:
+                    with app.connect() as conn:
+                        db.bootstrap_schema(conn)
+                except (*DB_ERRORS, OSError) as exc:
+                    click.echo(
+                        f"kb restore: the team's read access is not back ({db.first_line(exc)}): "
+                        "run kb-setup",
+                        err=True,
+                    )
+            raise
         with app.connect() as conn:
             db.bootstrap_schema(conn)
     # the safety path was already reported on stderr before the load
@@ -1673,6 +1818,8 @@ def search(
     cfg = app.cfg
     if team and app.other is not None:
         raise click.UsageError("--team searches every kb, --user one: pick one")
+    if team and cfg.server.local:
+        raise click.ClickException("local mode has no team server: kb search without --team")
     if app.other is not None and scope_flag:
         scopes: list[str] | None = [scope_flag, "global"]
     else:
@@ -3670,6 +3817,10 @@ def admin_server(app: App) -> Server:
 def admin_connection(app: App) -> psycopg.Connection[Any]:
     """kb_admin's connection to the server's maintenance database, autocommit."""
     ctx = click.get_current_context()
+    if app.cfg.server.local and not ctx.meta.get("admin_host"):
+        raise click.ClickException(
+            "local mode has no team server to administer (kb admin --host HOST names one)"
+        )
     path = ctx.meta.get("admin_password_file") or app.home / ".config" / "kb" / "admin-auth"
     password = db.read_password(path)
     if password is None:
@@ -3773,6 +3924,71 @@ def admin_remove_user(app: App, handle: str) -> None:
         with admin_connection(app) as conn:
             done = admin.remove_user(conn, handle)
     app.emit({"handle": handle, "done": done}, "\n".join(done))
+
+
+@admin_group.command(
+    "passwd",
+    help="A new generated password for HANDLE; their open sessions end. Prints it once, to hand "
+    "over in person, or with --out writes it to FILE (0600) and prints nothing of it.",
+)
+@click.argument("handle")
+@click.option(
+    "--out",
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Write the password to FILE (0600) instead of printing it: keeps it out of a transcript.",
+)
+@json_option
+@pass_app
+def admin_passwd(app: App, handle: str, out: Path | None) -> None:
+    with cli_errors():
+        db.check_handle(handle)
+    if handle == app.cfg.server.user and not app.cfg.server.local:
+        raise click.ClickException(
+            "that is you: kb passwd changes your own password and writes your password file"
+        )
+    out_fd = open_new_private(out) if out is not None else None
+    try:
+        with cli_errors(), admin_connection(app) as conn:
+            password, done = admin.set_password(conn, handle)
+    except BaseException:
+        if out is not None and out_fd is not None:
+            os.close(out_fd)
+            out.unlink(missing_ok=True)
+        raise
+    if out is not None and out_fd is not None:
+        with os.fdopen(out_fd, "w") as fh:
+            fh.write(password + "\n")
+        shown = [f"password: written to {out} (0600)"]
+    else:
+        shown = [
+            f"password: {password}",
+            "",
+            "Hand it over in person; it is stored nowhere. On their machine it replaces the one "
+            "line of their password file ([server] password_file, ~/.config/kb/pg-auth), 0600.",
+        ]
+    app.emit(
+        {
+            "handle": handle,
+            "role": db.role_name(handle),
+            "password": None if out is not None else password,
+            "file": str(out) if out is not None else None,
+            "done": done,
+        },
+        "\n".join([*done, *shown]),
+    )
+
+
+def open_new_private(path: Path) -> int:
+    """A new file at *path*, 0600, opened for writing before anything changes on the server: an
+    existing file or a link there is refused, so the password lands nowhere else."""
+    if not path.parent.is_dir():
+        raise click.UsageError(f"--out: no directory {path.parent}")
+    try:
+        return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise click.UsageError(f"--out: {path} exists; name a new file") from exc
+    except OSError as exc:
+        raise click.UsageError(f"--out: {path}: {exc.strerror}") from exc
 
 
 @admin_group.command("users", help="Every developer: role, whether it can log in, its database.")

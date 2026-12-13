@@ -93,7 +93,7 @@ sudo -u postgres psql -h /run/kb-postgresql -c 'SELECT version()'
   databases and reads nothing. `postgres`, the superuser, logs in only on the box's socket, as the
   `postgres` user.
 
-## Adding and removing developers
+## Developers: adding, passwords, removing
 
 From the admin's machine, with kb installed and the admin password in
 `~/.config/kb/admin-auth`:
@@ -103,12 +103,23 @@ kb admin --host kb.example.invalid add-user alex      # the admin's own kb first
 kb-setup --host kb.example.invalid --user alex        # the password add-user printed
 kb admin add-user ivan --cert-out ivan.crt            # ivan's password once, and the copy to hand over
 kb admin users
+kb admin passwd ivan                                  # a new password for ivan, printed once
+kb admin passwd ivan --out ivan-password.txt          # the same, written to a file (0600), not printed
 kb admin remove-user ivan                             # no login any more; kb_ivan stays, read-only
 ```
 
 A new developer gets their handle, the password and the certificate copy, in person, then runs
 `kb-setup --host ... --user ivan --sslrootcert ivan.crt` (the SHA-256 it prints is the one
 add-user printed) and `kb migrate neo4j` ([install.md](install.md), [migration.md](migration.md)).
+
+`kb admin passwd` is for a password someone forgot or lost: it sets a new generated one, ends
+the developer's open sessions, and prints it once for you to hand over; it goes in their
+`~/.config/kb/pg-auth`, one line, 0600. `--out FILE` writes it to a new file instead (an existing
+file or a link there is refused before anything changes) and prints nothing of it, which keeps it
+out of a terminal that an agent's transcript records. A removed developer cannot be given one
+(they cannot log in), `kb_admin`'s own is the box's (`kb-server init`), and your own goes through
+`kb passwd`, which writes your file itself. A developer who still knows theirs changes it with `kb passwd`, with no
+admin involved.
 
 ## Every night, every five minutes
 

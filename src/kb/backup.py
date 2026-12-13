@@ -116,16 +116,20 @@ def restore(
     *,
     today: dt.date,
     report: Callable[[str], None] = lambda _: None,
+    before_load: Callable[[], None] = lambda: None,
 ) -> Path:
     """A safety dump, then *dump_file* in place of your database's tables, in one transaction.
 
-    Returns the safety dump (``<backup.dir>/pre-restore-<date>[-n].dump``).
+    *before_load* runs between the two: the caller drops what the load cannot replace (the
+    team's policies, which the dump's tables are dropped from under). Returns the safety dump
+    (``<backup.dir>/pre-restore-<date>[-n].dump``).
     """
     check_dump(dump_file)
     private_mkdir(cfg.backup.dir)
     safety = backup_target(cfg.backup.dir, "pre-restore", today)
     dump(runner, cfg, safety)
     report(f"pre-restore dump: {safety}")
+    before_load()
     runner.run(
         (
             pg_tool("pg_restore"),
@@ -137,6 +141,11 @@ def restore(
             # the privileges are the server's and kb-setup's to give, not the dump's: a dump
             # carries the revokes a superuser made in the database, which an owner cannot replay
             "--no-privileges",
+            # the policies name kb_team, which a local PostgreSQL has not got; the bootstrap
+            # after the load puts them back where there is a team (docs/adr/0015). It also skips
+            # ENABLE ROW LEVEL SECURITY: until the bootstrap, --no-privileges alone keeps the
+            # team out of the new tables, so the two flags go together
+            "--no-policies",
             f"--dbname={db.database_name(cfg.server.user)}",
             str(dump_file),
         ),

@@ -20,6 +20,7 @@ password_file = "~/.config/kb/pg-auth"   # one line, 0600; kb-setup writes it
 sslmode = "verify-full"                  # TLS, the server's name checked against its certificate
 sslrootcert = "~/.config/kb/server.crt"  # a copy of the server's certificate, from the admin
 connect_timeout = 5                      # seconds; past them the session goes without memory
+local = false                            # true: kb runs its own PostgreSQL here (kb-setup --local)
 
 [scopes]                                 # name = absolute path; cwd inside -> that scope
 # my-project = "~/projects/my-project"
@@ -81,6 +82,14 @@ server's name or its address) against the names in it. The password the admin ha
 server cannot be reached in `connect_timeout` seconds, every command fails with one line naming the
 server and the reason, and `today`, `next`, `index` and `sync odoo` print it on stderr and exit 0:
 the session goes without memory until the network is back.
+
+`local = true` is kb on its own PostgreSQL on this machine, for you alone, with no team server
+(`kb-setup --local`, [install.md](install.md#on-your-own-machine)). `kb-setup --local` writes it
+with `host`, the socket directory `~/.local/share/kb/postgres` written out in full, and `port`;
+`password_file`, `sslmode` and `sslrootcert` are not used, since only your login user gets in, by
+peer authentication over the socket. A config with `local = true` and a `host` that is not a
+directory does not load. In local mode there is nobody else's kb to read: `--user`, `HANDLE:ID`,
+`kb search --team`, `kb admin` without `--host` and `kb passwd` say so and stop.
 
 A config from before the move to PostgreSQL still has a `[neo4j]` table. It loads: `kb migrate
 neo4j` reads its `bolt_port` to find the old store ([migration.md](migration.md)), `kb config show`

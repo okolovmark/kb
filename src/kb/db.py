@@ -485,6 +485,20 @@ def bootstrap_schema(conn: psycopg.Connection[Any]) -> list[str]:
     return notes
 
 
+def drop_team_policies(conn: psycopg.Connection[Any]) -> None:
+    """The team's read policies dropped, as the owner, before a restore replaces the tables they
+    depend on. Until bootstrap_schema puts them back the team reads nothing: the old tables keep
+    row-level security with no policy, and the restored ones come without the team's grant
+    (docs/adr/0015)."""
+    with transaction(conn) as tx:
+        for table in POLICIES:
+            tx.exec(
+                sql.SQL("DROP POLICY IF EXISTS {} ON {}").format(
+                    sql.Identifier(POLICY_NAME), sql.Identifier(table)
+                )
+            )
+
+
 def stored_version(tx: Tx) -> int | None:
     """The schema version the database holds; None for a database without kb's tables."""
     if tx.value("SELECT to_regclass('public.meta')") is None:
