@@ -1,24 +1,28 @@
-"""kb-setup: connect this machine's kb to the team server; safe to re-run.
+"""kb-setup: connect this machine's kb to the team server, or give it its own PostgreSQL here
+(--local); safe to re-run.
 
-It writes the ``[server]`` table of the config (host, handle), the password the admin handed over
-(0600) and the copy of the server's certificate that came with it, then connects as you, puts the
-schema of your database in place or brings it up to this kb's version, and registers the Claude
-Code plugin. Nothing runs
-locally: no service, no data directory (docs/install.md).
+With the team server it writes the ``[server]`` table of the config (host, handle), the password
+the admin handed over (0600) and the copy of the server's certificate that came with it. With
+--local it makes a PostgreSQL cluster of its own under ~/.local/share/kb/postgres and a systemd
+user unit that runs it (kb.local). Either way it then connects as you, puts the schema of your
+database in place or brings it up to this kb's version, and registers the Claude Code plugin
+(docs/install.md).
 """
 
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import click
 import psycopg
 
-from kb import db
-from kb.config import Config, ConfigError, config_path, load, render_default
+from kb import db, local
+from kb.config import HANDLE_RE, Config, ConfigError, config_path, load, render_default
+from kb.runner import Runner, SubprocessRunner, format_process_error
 
 # The Claude Code plugin the package ships, and where Claude Code reads plugin folders from: the
 # env block of the user's settings (never a project's), a path list.
@@ -29,17 +33,25 @@ PROFILE_PLUGIN = "~/.nix-profile/" + PLUGIN_TAIL
 OLD_UNIT = Path(".config/systemd/user/neo4j-kb.service")
 SECTION = re.compile(r"^\[server\]\s*(#.*)?$", re.MULTILINE)
 NEXT_SECTION = re.compile(r"^\[", re.MULTILINE)
+# initdb, postgres --version and systemctl go through this seam; the tests replace it
+RUNNER: Runner = SubprocessRunner()
 
 
 def toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def set_server_keys(text: str, values: dict[str, str | int]) -> str:
+def toml_value(value: str | int | bool) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return toml_string(value) if isinstance(value, str) else str(value)
+
+
+def set_server_keys(text: str, values: dict[str, str | int | bool]) -> str:
     """*text* (a config file) with the ``[server]`` keys of *values* set, every other line kept:
     an existing key's line is replaced, a missing one added under the table, a missing table
     appended."""
-    rendered = {k: toml_string(v) if isinstance(v, str) else str(v) for k, v in values.items()}
+    rendered = {k: toml_value(v) for k, v in values.items()}
     found = SECTION.search(text)
     if found is None:
         body = "".join(f"{k} = {v}\n" for k, v in rendered.items())
@@ -59,12 +71,12 @@ def set_server_keys(text: str, values: dict[str, str | int]) -> str:
 
 
 def write_private(path: Path, text: str) -> None:
-    """*text* into *path*, 0600 from the first byte."""
+    """*text* into *path*, 0600 from the first byte, an existing file's mode included."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as fh:
         fh.write(text)
-    path.chmod(0o600)
 
 
 def claude_plugin_dir(home: Path) -> str | None:
@@ -117,19 +129,27 @@ def claude_line(home: Path, *, dry_run: bool) -> str:
 
 
 def configure(
-    home: Path, *, host: str | None, user: str | None, port: int | None, dry_run: bool
+    home: Path,
+    *,
+    host: str | None,
+    user: str | None,
+    port: int | None,
+    dry_run: bool,
+    local_mode: bool | None = None,
 ) -> tuple[Config, Path, bool]:
-    """The config with [server] host / user / port as given; the file written unless *dry_run*.
-    Returns (config, its path, whether the file changed)."""
+    """The config with [server] host / user / port / local as given; the file written unless
+    *dry_run*. Returns (config, its path, whether the file changed)."""
     path = config_path(home)
     text = path.read_text() if path.exists() else render_default()
-    values: dict[str, str | int] = {}
+    values: dict[str, str | int | bool] = {}
     if host is not None:
         values["host"] = host
     if user is not None:
         values["user"] = db.check_handle(user)
     if port is not None:
         values["port"] = port
+    if local_mode is not None:
+        values["local"] = local_mode
     new = set_server_keys(text, values) if values else text
     changed = not path.exists() or new != text
     if changed and not dry_run:
@@ -200,7 +220,56 @@ def install_cert(cfg: Config, source: Path | None) -> str | None:
     return f"{target} (sha256 {db.fingerprint(target.read_text())})"
 
 
-@click.command(help="Connect kb to the team's PostgreSQL as HANDLE; safe to re-run.")
+def local_handle(home: Path) -> str:
+    """The handle of a local setup without --user: the config's, else the login name when it is
+    a handle."""
+    path = config_path(home)
+    if path.exists():
+        current = load(path=path, home=home).server.user
+        if current:
+            return current
+    name = local.os_user()
+    if HANDLE_RE.fullmatch(name):
+        return name
+    raise click.UsageError(
+        f"your login name {name!r} is not a handle: kb-setup --local --user HANDLE"
+    )
+
+
+def start_local(home: Path, handle: str) -> list[str]:
+    """The local cluster made or checked, its unit installed and running, the developer's role
+    and database in place; returns what changed."""
+    paths = local.paths(home)
+    version = local.major(RUNNER)
+    done, auth_changed = local.init_cluster(RUNNER, paths, version, handle)
+    kb, warning = local.kb_command(home)
+    had_unit = (home / local.UNIT_DIR / local.UNIT).exists()
+    unit, unit_changed = local.install_unit(home, kb)
+    if unit_changed:
+        done.append(f"wrote {unit}")
+    if auth_changed:
+        done.append(f"restarted {local.UNIT}: {handle} is the one let in now")
+    # a changed unit restarts too, so a running PostgreSQL is the one the new unit runs
+    local.start(
+        RUNNER, restart=auth_changed or (unit_changed and had_unit), unit_changed=unit_changed
+    )
+    local.wait_ready(paths)
+    done += local.provision(paths, handle)
+    if warning:
+        done.append(f"warning: {warning}")
+    return done
+
+
+@click.command(
+    help="Connect kb to the team's PostgreSQL as HANDLE, or with --local give it its own "
+    "PostgreSQL on this machine; safe to re-run."
+)
+@click.option(
+    "--local",
+    "local_mode",
+    is_flag=True,
+    help="kb's own PostgreSQL here, for you alone: no team server, no password, no TLS.",
+)
 @click.option("--host", help="The server's name or address (a directory: a unix socket).")
 @click.option("--user", "user", metavar="HANDLE", help="Your handle: you are kb_HANDLE.")
 @click.option("--port", type=int, help="Default 5432.")
@@ -227,6 +296,7 @@ def install_cert(cfg: Config, source: Path | None) -> str | None:
 )
 def main(
     *,
+    local_mode: bool,
     host: str | None,
     user: str | None,
     port: int | None,
@@ -240,44 +310,40 @@ def main(
     if home is not None and not dry_run:
         raise click.UsageError("--home is only valid together with --dry-run")
     home = home or Path.home()
+    if local_mode:
+        refuse_team_flags(host=host, port=port, sslrootcert=sslrootcert, stdin=password_stdin)
     try:
-        cfg, path, changed = configure(home, host=host, user=user, port=port, dry_run=dry_run)
+        if local_mode:
+            cfg, path, changed = configure(
+                home,
+                host=str(local.paths(home).root),
+                user=user or local_handle(home),
+                port=local.PORT,
+                dry_run=dry_run,
+                local_mode=True,
+            )
+        else:
+            cfg, path, changed = configure(
+                home,
+                host=host,
+                user=user,
+                port=port,
+                dry_run=dry_run,
+                local_mode=False if host is not None else None,
+            )
     except (ConfigError, db.DbError) as exc:
         raise click.ClickException(str(exc)) from exc
-    server = cfg.server
     if dry_run:
-        click.echo(f"# {path}{' (would change)' if changed else ''}")
-        click.echo(f"server:   {db.describe(server) if server.host else '-'}")
-        click.echo(f"user:     {db.role_name(server.user) if server.user else '-'}")
-        click.echo(f"password: {server.password_file}")
-        click.echo(f"cert:     {server.sslrootcert} (sslmode {server.sslmode})")
+        print_dry_run(cfg, path, changed)
         if not no_claude_plugin:
             click.echo(f"# claude plugin: {claude_line(home, dry_run=True)}")
         return
+    server = cfg.server
     if not server.host or not server.user:
-        raise click.UsageError("first run: kb-setup --host HOST --user HANDLE")
-    try:
-        cert = install_cert(cfg, sslrootcert)
-        ensure_password(cfg, password_stdin=password_stdin)
-        with db.connect(cfg) as conn:
-            notes = db.bootstrap_schema(conn)
-            with db.transaction(conn, read_only=True) as tx:
-                counter = db.counter_value(tx)
-                total = tx.value("SELECT count(*) FROM records")
-                team = [db.handle_of(d) for d in db.team_databases(tx)]
-    except (psycopg.Error, db.DbError, OSError) as exc:
-        message = db.first_line(exc) if isinstance(exc, psycopg.Error) else str(exc)
-        raise click.ClickException(message) from exc
+        raise click.UsageError("first run: kb-setup --host HOST --user HANDLE, or kb-setup --local")
     lines = [
         f"config:   {path}{' (written)' if changed else ''}",
-        f"server:   {db.describe(server)}",
-        f"database: {db.database_name(server.user)} as {db.role_name(server.user)}",
-        f"password: {server.password_file}",
-        *([f"cert:     {cert}"] if cert else []),
-        f"schema:   version {db.SCHEMA_VERSION}",
-        f"records:  {total}   counter: {counter}",
-        f"team:     {', '.join(team) or '-'}",
-        *(f"note:     {n}" for n in notes),
+        *connect_and_bootstrap(cfg, home, sslrootcert=sslrootcert, password_stdin=password_stdin),
     ]
     if (home / OLD_UNIT).exists():
         lines.append(
@@ -287,3 +353,73 @@ def main(
     click.echo("\n".join(lines))
     if not no_claude_plugin:
         click.echo(f"claude:   {claude_line(home, dry_run=False)}")
+
+
+def refuse_team_flags(
+    *, host: str | None, port: int | None, sslrootcert: Path | None, stdin: bool
+) -> None:
+    """--local with a flag that only a team server takes is a usage error."""
+    given = {
+        "--host": host,
+        "--port": port,
+        "--sslrootcert": sslrootcert,
+        "--password-stdin": stdin,
+    }
+    for flag, value in given.items():
+        if value:
+            raise click.UsageError(f"--local takes no {flag}: kb's own PostgreSQL needs none")
+
+
+def print_dry_run(cfg: Config, path: Path, changed: bool) -> None:
+    server = cfg.server
+    click.echo(f"# {path}{' (would change)' if changed else ''}")
+    click.echo(f"server:   {db.describe(server) if server.host else '-'}")
+    click.echo(f"user:     {db.role_name(server.user) if server.user else '-'}")
+    if server.local:
+        click.echo(f"mode:     local ({local.UNIT}, no password, no TLS)")
+    else:
+        click.echo(f"password: {server.password_file}")
+        click.echo(f"cert:     {server.sslrootcert} (sslmode {server.sslmode})")
+
+
+def connect_and_bootstrap(
+    cfg: Config, home: Path, *, sslrootcert: Path | None, password_stdin: bool
+) -> list[str]:
+    """The local cluster, or the certificate and the password; then the schema as you. Returns
+    the summary lines after the config's."""
+    server = cfg.server
+    cert: str | None = None
+    made: list[str] = []
+    try:
+        if server.local:
+            made = start_local(home, server.user)
+        else:
+            cert = install_cert(cfg, sslrootcert)
+            ensure_password(cfg, password_stdin=password_stdin)
+        with db.connect(cfg) as conn:
+            notes = db.bootstrap_schema(conn)
+            with db.transaction(conn, read_only=True) as tx:
+                counter = db.counter_value(tx)
+                total = tx.value("SELECT count(*) FROM records")
+                team = [db.handle_of(d) for d in db.team_databases(tx)]
+    except subprocess.CalledProcessError as exc:
+        raise click.ClickException(format_process_error(exc)) from exc
+    except (psycopg.Error, db.DbError, local.LocalError, OSError) as exc:
+        message = db.first_line(exc) if isinstance(exc, psycopg.Error) else str(exc)
+        raise click.ClickException(message) from exc
+    if server.local:
+        mode = [f"mode:     local, {n}" for n in made] or [f"mode:     local, {local.UNIT} running"]
+        # a local database is never shared: the bootstrap's note on it says nothing new
+        notes = [n for n in notes if not n.startswith(f"no role {db.TEAM_ROLE}")]
+    else:
+        mode = [f"password: {server.password_file}"]
+    return [
+        f"server:   {db.describe(server)}",
+        f"database: {db.database_name(server.user)} as {db.role_name(server.user)}",
+        *mode,
+        *([f"cert:     {cert}"] if cert else []),
+        f"schema:   version {db.SCHEMA_VERSION}",
+        f"records:  {total}   counter: {counter}",
+        f"team:     {'- (local mode: no team)' if server.local else ', '.join(team) or '-'}",
+        *(f"note:     {n}" for n in notes),
+    ]

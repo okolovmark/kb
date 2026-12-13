@@ -1,7 +1,7 @@
 # kb
 
-Your notes, your todo and your session history in one store, on your team's PostgreSQL: yours to
-write, your teammates' to read.
+Your notes, your todo and your session history in one store: on a PostgreSQL of its own on your
+machine, or on your team's, where it is yours to write and your teammates' to read.
 
 ```console
 $ kb today
@@ -24,9 +24,9 @@ on Monday. A ticket grows louder the longer it sits on you. None of them shout o
 
 The same store holds what you know, not only what you owe. A note, a rule you want followed, a
 reference and the session you learned it in are all records, linked to each other, searchable in one
-place, and small enough to hand to an assistant at the start of every session. And what one
-developer learned, the others can read: every kb is on one server, each developer writes their
-own, and the database lets nobody else write it.
+place, and small enough to hand to an assistant at the start of every session. And with a team,
+what one developer learned the others can read: every kb is on one server, each developer writes
+their own, and the database lets nobody else write it.
 
 ## Highlights
 
@@ -50,10 +50,23 @@ own, and the database lets nobody else write it.
   the Lucene index it replaces.
 - **Raw SQL whenever you want it.** `kb query` reads and writes your own kb; the commands are a
   convenience, not a cage.
-- **Installed through Nix, the server too.** One `nix profile install`, one `kb-setup`, nothing
-  running on your machine; the server is a Nix configuration for a plain Linux box.
+- **Installed through Nix, the server too.** One `nix profile install`, one `kb-setup --local`
+  for kb on its own PostgreSQL on your machine; or one `kb-setup` against a team server, which is
+  a Nix configuration for a plain Linux box. A `kb backup` moves a kb from either to the other.
 
 ## Install
+
+On your own machine, for you alone (Nix with flakes, a Linux with systemd):
+
+```sh
+nix profile install github:okolovmark/kb
+kb-setup --local
+kb status
+```
+
+`kb-setup --local` makes a PostgreSQL cluster of kb's own under `~/.local/share/kb/postgres`, run
+by a systemd user unit, reachable only by your login user over a unix socket: no server, no
+password, no network port. With a team server instead:
 
 ```sh
 nix profile install github:okolovmark/kb
@@ -62,7 +75,8 @@ kb status
 ```
 
 The server's admin gives you, in person, a handle, a password and a copy of the server's
-certificate (`kb admin add-user`, [docs/server.md](docs/server.md)). `kb-setup` is idempotent and safe to re-run. It
+certificate (`kb admin add-user`, [docs/server.md](docs/server.md)); `kb passwd` changes the
+password later. `kb-setup` is idempotent and safe to re-run. It
 writes the `[server]` table of `~/.config/kb/config.toml`, the password and the certificate beside it,
 connects as you over TLS and puts the schema of your database in place, plus the kb plugin on
 `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json` when Claude Code is installed (a standup
@@ -121,7 +135,8 @@ the summary an assistant reads at session start, `context` lists what is known a
 areas, `consolidate` proposes merges, condensing and archiving of knowledge records (and writes
 nothing), `tags` shows the vocabulary, `session` manages the session record, `sync odoo` and
 `sync git` pull tickets, decision records and a project's glossary in, `backup` and `restore`
-handle the dumps, `query` takes SQL, and `admin` adds and removes the team's developers.
+handle the dumps, `query` takes SQL, `passwd` changes your password on a team server, and
+`admin` adds and removes the team's developers and resets their passwords.
 
 ## How it is organised
 
@@ -180,14 +195,15 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | `adr.prefixes` | empty | scope to key prefix: `kb add --kind adr` there issues `<prefix>-ADR-<n>`; `kb scope adr NAME PREFIX` writes one |
 | `adr.stale_hours` | `24` | how old a synced copy of decision records may be before `kb adr check` and the reads call it unavailable |
 | `server.host`, `server.user` | empty | the team server and your handle; `kb-setup` writes them |
+| `server.local` | `false` | kb on its own PostgreSQL on this machine; `kb-setup --local` writes it |
 
 Every key, the Odoo sources and the per-record overrides are in
 [docs/configuration.md](docs/configuration.md).
 
 ## Backups
 
-The server dumps every developer's kb and the roles each night ([docs/server.md](docs/server.md)).
-Your own, whenever you like:
+A team server dumps every developer's kb and the roles each night
+([docs/server.md](docs/server.md)). Your own, whenever you like:
 
 ```sh
 kb backup                                     # pg_dump to ~/kb-backups/kb_<you>-<date>.dump
@@ -195,7 +211,8 @@ kb restore ~/kb-backups/kb_ivan-2026-12-11.dump
 ```
 
 `restore` dumps the current database before it loads anything and loads in one transaction, so a
-truncated archive cannot cost you the store.
+truncated archive cannot cost you the store. The same dump moves a kb between a team server and
+your own machine, either way ([docs/install.md](docs/install.md#moving-between-a-team-server-and-your-own-machine)).
 
 ## More
 

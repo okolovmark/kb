@@ -1,5 +1,5 @@
 """The team server's roles: the server-wide ones (kb-server init), and one developer's role and
-database (kb admin add-user / remove-user), docs/adr/0013.
+database (kb admin add-user / remove-user / passwd), docs/adr/0013.
 
 kb_admin has CREATEDB and CREATEROLE and nothing else: no superuser, no BYPASSRLS, no
 membership in kb_team (so it cannot read a kb database), and pg_signal_backend to end a removed
@@ -228,16 +228,53 @@ def remove_user(admin: psycopg.Connection[Any], handle: str) -> list[str]:
         raise AdminError(f"no role {role}")
     ident = sql.Identifier(role)
     admin.execute(sql.SQL("ALTER ROLE {} NOLOGIN PASSWORD NULL").format(ident))
+    return [
+        f"{role} can no longer log in",
+        end_sessions(admin, role),
+        f"database {db.database_name(handle)} stays, readable by {db.TEAM_ROLE}",
+    ]
+
+
+def end_sessions(admin: psycopg.Connection[Any], role: str) -> str:
+    """Every open session of *role* ended, never the one asking; says how many."""
     ended = admin.execute(
-        "SELECT count(pg_terminate_backend(pid)) AS n FROM pg_stat_activity WHERE usename = %(r)s",
+        "SELECT count(pg_terminate_backend(pid)) AS n FROM pg_stat_activity "
+        "WHERE usename = %(r)s AND pid <> pg_backend_pid()",
         {"r": role},
     ).fetchone()
     count = ended["n"] if isinstance(ended, dict) else ended[0]
-    return [
-        f"{role} can no longer log in",
-        f"ended {count} open session{'s' if count != 1 else ''}",
-        f"database {db.database_name(handle)} stays, readable by {db.TEAM_ROLE}",
-    ]
+    return f"ended {count} open session{'s' if count != 1 else ''}"
+
+
+def set_password(admin: psycopg.Connection[Any], handle: str) -> tuple[str, list[str]]:
+    """A new generated password for a developer who can log in, and their open sessions ended
+    (they were opened with the old one). Returns the password, shown once, and what it did."""
+    role = db.role_name(handle)
+    if role in (db.ADMIN_ROLE, db.TEAM_ROLE):
+        # the admin's own password is the box's superuser's to set (kb-server init), and
+        # kb_team is a group nobody logs in as
+        raise AdminError(f"{role} is not a developer: kb admin users lists the developers")
+    row = admin.execute(
+        "SELECT rolcanlogin FROM pg_roles WHERE rolname = %(r)s", {"r": role}
+    ).fetchone()
+    if row is None:
+        raise AdminError(f"no role {role}: kb admin users lists the developers")
+    if not (row["rolcanlogin"] if isinstance(row, dict) else row[0]):
+        raise AdminError(f"{role} cannot log in (removed): a password would not let it in")
+    password = new_password()
+    admin.execute(
+        sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+            sql.Identifier(role), sql.Literal(scram_verifier(password))
+        )
+    )
+    return password, [f"new password for {role}", end_sessions(admin, role)]
+
+
+def change_own_password(conn: psycopg.Connection[Any], password: str) -> None:
+    """The connected role's own password replaced: PostgreSQL lets a role change its own."""
+    conn.execute(
+        sql.SQL("ALTER ROLE CURRENT_USER PASSWORD {}").format(sql.Literal(scram_verifier(password)))
+    )
 
 
 def users(admin: psycopg.Connection[Any]) -> list[dict[str, Any]]:

@@ -22,6 +22,7 @@ password_file = "~/.config/kb/pg-auth"   # one line, 0600; kb-setup writes it
 sslmode = "verify-full"                  # TLS, the server's name checked against its certificate
 sslrootcert = "~/.config/kb/server.crt"  # a copy of the server's certificate, from the admin
 connect_timeout = 5                      # seconds; past them the session goes without memory
+local = false                            # true: kb runs its own PostgreSQL here (kb-setup --local)
 
 [scopes]                                 # name = absolute path; cwd inside -> that scope
 # my-project = "~/projects/my-project"
@@ -101,6 +102,8 @@ class Server:
     sslmode: str
     sslrootcert: Path
     connect_timeout: int
+    # local mode: this machine's own PostgreSQL for one person, no team (kb-setup --local)
+    local: bool = False
 
 
 @dataclass(frozen=True)
@@ -302,6 +305,11 @@ def _check_server(server: Server) -> None:
     if server.connect_timeout < 1:
         raise ConfigError(
             f"server.connect_timeout: {server.connect_timeout} is not a number of seconds"
+        )
+    if server.local and not str(server.host).startswith("/"):
+        raise ConfigError(
+            f"server.local: kb's own PostgreSQL is reached through its socket directory, and "
+            f"server.host is {server.host!r}; kb-setup --local writes both"
         )
 
 

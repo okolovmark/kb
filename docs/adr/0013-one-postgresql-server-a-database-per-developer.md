@@ -14,7 +14,8 @@ Status: accepted; supersedes [0001](0001-neo4j-community-is-the-canonical-store.
 [0006](0006-search-stays-lexical-with-the-summary-indexed.md); amended by
 [0014](0014-a-project-scope-can-be-private.md) (a project scope can be private: the policies
 test a `private` flag the database writes from the scope, and the index's `personal` column is
-`private`)
+`private`) and [0015](0015-kb-runs-on-its-own-postgresql-too.md) (kb runs on its own
+PostgreSQL too: `kb-setup --local`, so "nothing runs locally" holds for the team server only)
 
 ## Context
 

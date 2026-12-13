@@ -4,7 +4,7 @@ Building, testing and changing kb, and where the code lives. Back to the [README
 
 ```sh
 nix develop                           # Python 3.14 venv: kb editable from src/, pytest, ruff, uv; PostgreSQL 18 and openssl on PATH; KB_PG_BIN set
-pytest                                # 428 tests; one throwaway PostgreSQL per run on a unix socket in a temp dir, ~60 s
+pytest                                # 442 tests; one throwaway PostgreSQL per run on a unix socket in a temp dir, ~60 s
 ruff check . && ruff format --check .
 claude plugin test claude-plugin      # the Claude Code plugin; claude plugin validate claude-plugin checks its manifest and hooks
 uv lock                               # after editing dependencies; uv.lock is what the flake builds (UV_NO_SYNC=1 in the shell)
@@ -26,7 +26,11 @@ second PostgreSQL on the files it renders, TLS and all; the scope's `.kb/tags.to
 meet the refusal. The fake Odoo of `test_sync_odoo.py` has no `project.decision.record` unless a
 test installs it (the `odoo_adr` fixture), so every older sync test is also the case of an Odoo
 without decision records; the git tests of `test_adr.py` and `test_glossary.py` push to a bare
-`origin` in the test's temporary directory and clone it into the `proj` checkout. The search eval of ADR 0006 holds employer content and is never committed; it runs against a
+`origin` in the test's temporary directory and clone it into the `proj` checkout.
+`test_local.py` runs `kb-setup --local` for real in a home of its own under `/tmp` (short, for
+the socket path): `initdb` and PostgreSQL run, `systemctl` is faked and its `enable --now` starts
+the cluster as the unit's `kb postgres` would; the move between the team server and a local kb
+goes through `kb backup` and `kb restore` both ways. The search eval of ADR 0006 holds employer content and is never committed; it runs against a
 migrated copy of a real store, outside the repository.
 
 ## Layout
@@ -36,7 +40,8 @@ flake.nix          uv2nix build: packages.{default,kb,postgresql}, apps.{default
 pyproject.toml     project, dev group, ruff and pytest config; uv.lock is the source of truth
 src/kb/            cli.py (click group, every command), setup.py (kb-setup), config.py,
                    db.py (connection, schema, row-level security, the search trigger, counter, meta),
-                   admin.py (roles: kb_team, kb_admin, a developer's role and database),
+                   admin.py (roles: kb_team, kb_admin, a developer's role and database,
+                   passwords), local.py (local mode: the cluster, its unit, kb postgres),
                    backup.py (pg_dump / pg_restore), server.py (kb-server: the box's init, roles,
                    backups, health), runner.py (subprocess seam), records.py (records, events,
                    links, the BM25 search, task bookkeeping),
