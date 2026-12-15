@@ -15,6 +15,7 @@ import {
 } from '../hooks/journal'
 import { parseNode } from '../hooks/node'
 import { noticesLabel, parseNotices, parseToday, plusDays, projectTasks } from '../hooks/today'
+import { parseUpdates, updateToast } from '../hooks/updates'
 import type { KbNotice } from '../types'
 
 const ROOT = '/p'
@@ -73,6 +74,15 @@ const SHOW = JSON.stringify({
 })
 const NOTICE_A: KbNotice = { id: 901, scope: 'proj', title: 'kb upgraded', body: 'first line\n\nafter a blank' }
 const NOTICE_B: KbNotice = { id: 902, scope: 'global', title: 'backup restored', body: '' }
+// two rows of `kb --json updates`
+const UPDATE_A = {
+  id: 412, key: 'proj:update:2026-10-07-postgres-18', scope: 'proj', title: 'Move the dev database to PostgreSQL 18',
+  summary: null, created: '2026-10-07', pull_only: true, commit: 'c0ffee',
+}
+const UPDATE_B = {
+  id: 413, key: 'proj:update:2026-10-07-setup', scope: 'proj', title: 'Re-run the project setup',
+  summary: null, created: '2026-10-07', pull_only: false, commit: 'c0ffee',
+}
 type Submitted = { text: string; origin: unknown }
 
 type Use = { tool_use_id: string; tool: string; input: Record<string, unknown>; text?: string }
@@ -89,6 +99,9 @@ function engine(
   waiting: KbNotice[] = [],
   // kb's session records and the root's scope (null: in no scope); without it every kb call succeeds
   sessions?: { ids: Set<string>; scope: string | null },
+  // the open updates `kb --json updates` prints (the rows as kb writes them), and the toasts shown;
+  // with an error, the sync fails and the list is kb's error answer
+  updates: { open?: Record<string, unknown>[]; toasts?: string[]; error?: string } = {},
 ): MockClock {
   mock.env(on, { TMPDIR: '/t' })
   mock.store(on)
@@ -109,7 +122,10 @@ function engine(
   on('ui.panes', () => ({
     value: panes.list.map(pane => ({ ...pane, title: pane.id, isFocused: false, isPlaced: true })),
   }))
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_$, e) => {
+    updates.toasts?.push(e.text)
+    return { value: undefined }
+  })
   on('prompt.submit', (_$, e) => {
     submitted.push({ text: e.text, origin: e.origin })
     return { text: e.text }
@@ -138,6 +154,12 @@ function engine(
       if (at >= 0) waiting.splice(at, 1)
     }
     const notices = JSON.stringify({ date: '2026-10-07', scope: 'proj', notices: waiting })
+    if (updates.error !== undefined && e.argv[1] === 'sync') return ran(0, '', `kb sync git: ${updates.error}\n`)
+    const open = JSON.stringify(
+      updates.error !== undefined
+        ? { error: updates.error, updates: [] }
+        : { date: '2026-10-07', scope: 'proj', updates: updates.open ?? [] },
+    )
     const stdout =
       e.argv[0] === 'git'
         ? 'beef123 [FIX] quiet commit\n'
@@ -147,9 +169,11 @@ function engine(
             ? SHOW
             : e.argv[2] === 'notices'
               ? notices
-              : e.argv.includes('personal')
-                ? PERSONAL
-                : TODAY
+              : e.argv[2] === 'updates'
+                ? open
+                : e.argv.includes('personal')
+                  ? PERSONAL
+                  : TODAY
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   // a commit with -q prints nothing; any other call answers with a commit line
@@ -210,6 +234,21 @@ describe('parsers', () => {
     expect(parseNotices('kb: NO MEMORY')).toBe(null)
     expect(noticesLabel(1)).toBe('1 notice')
     expect(noticesLabel(3)).toBe('3 notices')
+  })
+
+  test('updates', async () => {
+    const shown = JSON.stringify({ date: '2026-10-07', scope: 'proj', updates: [UPDATE_A, { title: 'no id' }, UPDATE_B] })
+    expect(parseUpdates(shown)).toEqual([
+      { id: 412, title: 'Move the dev database to PostgreSQL 18', created: '2026-10-07', pullOnly: true },
+      { id: 413, title: 'Re-run the project setup', created: '2026-10-07', pullOnly: false },
+    ])
+    // kb prints an error with exit 0 and an empty list: no list at all, not "up to date"
+    expect(parseUpdates(JSON.stringify({ error: 'kb server unreachable', updates: [] }))).toBe(null)
+    expect(parseUpdates(TODAY)).toBe(null)
+    expect(parseUpdates('kb: NO MEMORY')).toBe(null)
+    expect(updateToast({ id: 412, title: 'Move the dev database', created: '2026-10-07', pullOnly: true })).toBe(
+      'kb: update [412] Move the dev database: ask Claude to update',
+    )
   })
 
   test("the close prompt's kb add names a scope kb add takes", async () => {
@@ -522,4 +561,54 @@ test("the band's open brings the pane from behind another tab", async ($, on) =>
   await band.press({ key: 'kb-open' })
   expect(panes.calls).toEqual(['close kb-today', 'open kb-today'])
   await band.unmount()
+})
+
+const HALF_HOUR = 30 * 60_000
+
+test('every 30 minutes: fetch and sync, then a toast for each open update not toasted yet', async ($, on) => {
+  const runs: string[][] = []
+  const toasts: string[] = []
+  const open: Record<string, unknown>[] = []
+  const clock = engine(on, runs, [], { list: [], calls: [] }, [], [], undefined, { open, toasts })
+  await $.session.start({ cwd: ROOT, surface: 'desktop', isInteractive: true })
+  // the session start leaves updates to the project's own hook
+  expect(runs.some(argv => argv.includes('updates'))).toBe(false)
+
+  await clock.advance(HALF_HOUR - 1)
+  expect(runs.some(argv => argv.includes('updates'))).toBe(false)
+  await clock.advance(1)
+  const sync = runs.findIndex(argv => argv.join(' ') === 'kb sync git --fetch')
+  const read = runs.findIndex(argv => argv.join(' ') === 'kb --json updates')
+  expect(sync).toBeGreaterThanOrEqual(0)
+  expect(read).toBeGreaterThan(sync)
+  expect(toasts).toEqual([])
+
+  // a note merged meanwhile: one toast, once
+  open.push(UPDATE_A)
+  runs.length = 0
+  await clock.advance(HALF_HOUR)
+  expect(toasts).toEqual(['kb: update [412] Move the dev database to PostgreSQL 18: ask Claude to update'])
+  // the band learns of the new loud task at once
+  expect(runs).toContainEqual(['kb', '--json', 'next', '--all'])
+  await clock.advance(HALF_HOUR)
+  expect(toasts.length).toBe(1)
+
+  // a second one: only the new one is toasted
+  open.push(UPDATE_B)
+  await clock.advance(HALF_HOUR)
+  expect(toasts).toEqual([
+    'kb: update [412] Move the dev database to PostgreSQL 18: ask Claude to update',
+    'kb: update [413] Re-run the project setup: ask Claude to update',
+  ])
+})
+
+test('an update check that fails toasts nothing', async ($, on) => {
+  const runs: string[][] = []
+  const toasts: string[] = []
+  const error = 'kb server kb.example.invalid:5432, database kb_mark: timeout expired'
+  const clock = engine(on, runs, [], { list: [], calls: [] }, [], [], undefined, { open: [UPDATE_A], toasts, error })
+  await $.session.start({ cwd: ROOT, surface: 'desktop', isInteractive: true })
+  await clock.advance(HALF_HOUR)
+  expect(runs).toContainEqual(['kb', '--json', 'updates'])
+  expect(toasts).toEqual([])
 })

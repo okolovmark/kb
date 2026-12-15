@@ -25,6 +25,7 @@ import {
   plusDays,
   projectTasks,
 } from './today'
+import { parseUpdates, updateToast } from './updates'
 
 const PANE = 'kb-today'
 // the band row's and the pane's name: it lists tasks alone, not the notes and sessions kb also holds
@@ -40,6 +41,8 @@ const LIST_IDS = ['project', 'personal'] as const
 // the notices block's header and the band's count of it
 const NOTICE = { glyph: '✉', color: 'suggestion' } as const
 const REFRESH_MS = 5 * 60_000
+// how often a session fetches the project's default branch for new update notes
+const UPDATES_MS = 30 * 60_000
 const JOURNALS_KEPT = 30
 const WIDE = 110
 
@@ -57,6 +60,7 @@ const nodeLoading = atom({ plugin: 'kb', key: 'nodeLoading' } as const, null)
 const view = atom({ plugin: 'kb', key: 'view' } as const, null)
 const showOthers = atom({ plugin: 'kb', key: 'showOthers' } as const, false)
 const journal = atom({ plugin: 'kb', key: 'journal' } as const, EMPTY_JOURNAL)
+const toasted = atom({ plugin: 'kb', key: 'toasted' } as const, [])
 
 // kb resolves its scope from the working directory, so it runs in the session's project root
 async function kb($: EngineInterface, args: readonly string[]): Promise<ProcessRunResult> {
@@ -104,6 +108,31 @@ async function refreshNotices($: EngineInterface): Promise<void> {
     await update($, notices, () => parsed)
   } catch (error) {
     $.ui.log(`kb: no notices: ${String(error)}`, { to: 'debug' })
+  }
+}
+
+// Update notes merged while the session runs: `kb sync git --fetch` fetches the default branch and
+// turns a new note into a loud task (and closes the ones HEAD holds), then a toast names each open
+// update this session has not toasted yet. A failure goes to the debug log, as a refresh's does.
+async function checkUpdates($: EngineInterface): Promise<void> {
+  try {
+    const synced = await kb($, ['sync', 'git', '--fetch'])
+    if (synced.exitCode !== 0) $.ui.log(`kb: sync git failed: ${failure(synced)}`, { to: 'debug' })
+    const run = await kb($, ['--json', 'updates'])
+    const open = run.exitCode === 0 ? parseUpdates(run.stdout) : null
+    if (open === null) {
+      $.ui.log(`kb: no updates: ${failure(run)}`, { to: 'debug' })
+      return
+    }
+    const seen = await read($, toasted)
+    const fresh = open.filter(found => !seen.includes(found.id))
+    if (fresh.length === 0) return
+    await update($, toasted, ids => [...ids, ...fresh.map(found => found.id)])
+    for (const found of fresh) $.ui.toast(updateToast(found))
+    // the band counts the new loud task
+    await refreshToday($)
+  } catch (error) {
+    $.ui.log(`kb: no updates: ${String(error)}`, { to: 'debug' })
   }
 }
 
@@ -308,6 +337,7 @@ export const register: Register = on => {
       }
     }
     $.clock.every(REFRESH_MS, () => void refreshToday($))
+    $.clock.every(UPDATES_MS, () => void checkUpdates($))
     return started
   })
 
