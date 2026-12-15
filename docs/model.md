@@ -1,8 +1,8 @@
 # The model
 
 Records and their properties, the five kinds of schedule and the urgency each produces, events,
-relationships, decision records, glossary terms, sessions, the team's kbs, the tables, and the
-commands that work on them. Back to the [README](../README.md).
+relationships, decision records, glossary terms, update tasks, sessions, the team's kbs, the
+tables, and the commands that work on them. Back to the [README](../README.md).
 
 Records are addressed by id, slug or key (`external_id`: a ticket's `SHOP-1204`, a decision
 record's `SHOP-ADR-42`, a glossary term's `shop:term:Quotation`); a key several records in the
@@ -26,7 +26,8 @@ levels has none and counts as normal), `tags`, `source` (`manual` | `odoo` | `gi
 Markdown), `estimate` (hours), `open_questions` and `odoo_tags` (the tags the sync gave the record,
 the only ones it takes away again): [configuration.md](configuration.md#odoo-sources). A decision
 record has properties of its own: [Decision records](#decision-records); a glossary term comes
-from its repository only: [Glossary terms](#glossary-terms).
+from its repository only: [Glossary terms](#glossary-terms); an update task carries `git_commit`
+and `pull_only`: [Update tasks](#update-tasks).
 
 `kb add TITLE` creates one, a task unless `--kind` says otherwise (any kind but `term`, which
 `kb sync git` writes, and `session`, which `kb session open` does), with the scope from `--scope`,
@@ -343,6 +344,77 @@ does not take the kind. Terms stay out of `kb index` (unless `--kinds` names `te
 `kb today` and `kb next`, and of `kb consolidate`; `kb context` lists the live ones with the
 other knowledge, and `kb add`'s duplicate check never compares a note with one.
 
+## Update tasks
+
+An update task is a task `kb sync git` makes from an update note of a project's repository,
+`.kb/updates/<YYYY-MM-DD>-<slug>.md` at the default branch: something every developer does after a
+pull request lands (format: [configuration.md](configuration.md#update-notes)). Each developer's
+own kb holds their own task, closed by their own pull. Reasoning:
+[adr/0016](adr/0016-environment-updates-are-notes-in-the-project-repository.md).
+
+- **Identity**: the note's file name within its scope. `external_id` is
+  `<scope>:update:<file stem>` (`kb show proj:update:2026-12-15-postgres-18`), `source` `git`,
+  `origin` `update-sync`, no slug.
+- **From the note**: title, summary and body; `pull_only` (true unless the note says false);
+  `git_commit`, the commit that added the note to the default branch.
+- **Loud from the first day**: `sched` age anchored on the day it was made, `escalation`
+  `{"whisper": 0, "normal": 0, "loud": 0}` and `days = any`, so it is L3 on the standup from day
+  0, on working and off days alike. Tags `tooling` and `config`.
+- **Created once**: an edited note rewrites the title, summary, body and `pull_only` of an open
+  task, except a field edited by hand (`kb edit`, `kb append`), which stays; a task done or
+  archived is never opened, changed or made again. A note gone from the branch archives its open
+  task, `gone from origin/main`.
+- **Closed by the pull**: every `kb sync git` closes each open task with `pull_only` whose
+  `git_commit` the checkout's `HEAD` holds, with a `done` event noted
+  `pulled: HEAD holds <commit>` (the full commit in its payload). With `pull_only` false the task
+  stays open until `kb done`. It is a task like any other: `snooze`, `done` and `archive` work.
+
+`kb updates [--scope S] [--team] [--json]` lists the open update tasks of the view (S plus
+`global`; default the cwd scope, every scope outside one), oldest first:
+
+```
+kb updates 2026-12-15 (proj)
+[412] Move the dev database to PostgreSQL 18  · 2026-12-15, pull only
+[413] Re-run the project setup  · 2026-12-15, steps after the pull
+```
+
+`no open updates` when there are none. `kb show <id>` has the instructions. `--json` prints
+
+```json
+{
+  "date": "2026-12-15",
+  "scope": "proj",
+  "updates": [
+    {
+      "id": 412,
+      "key": "proj:update:2026-12-15-postgres-18",
+      "scope": "proj",
+      "title": "Move the dev database to PostgreSQL 18",
+      "summary": "the dev shell now starts PostgreSQL 18",
+      "created": "2026-12-15",
+      "pull_only": true,
+      "commit": "3f0c2a9d4b7e5c1a8f6d2e0b9c4a7f1e3d5b8c2a"
+    }
+  ]
+}
+```
+
+`created` is the day the task was made, in kb's timezone; `commit` is null for a note whose
+commit git did not name. Exit 0 always, so a session hook can call it: an error is one line on
+stderr, or `{"error": "...", "updates": []}` under `--json`.
+
+`--team` reads every developer of the team (the list `kb status` shows, you included) through
+the team's read-only access, a block each by handle: `<handle>: up to date`, `<handle>: n open`
+and a line per update (`[ivan:412] …`), or `<handle>: unreadable: <why>` for a kb that cannot be
+read, its schema older than update notes included, which is never counted as up to date. Under
+`--json`: `{date, scope, team: [{user, readable, updates}]}`, each update with its `ref`
+(`ivan:412`, your own as the bare id), and `{user, readable: false, error}` for an unreadable
+kb; on an error of your own kb, `{"error": "...", "team": []}`. Local mode has no team:
+`--team` refuses there.
+
+The kb plugin runs `kb sync git --fetch` and then `kb updates --json` every 30 minutes of a
+session and shows a toast for each open update it has not shown in that session.
+
 ## Scopes and the view
 
 The scope filter of `today`, `next`, `search` and `index`: `--scope S` shows S plus `global`;
@@ -403,7 +475,7 @@ What `kb query` reads and writes ([configuration.md](configuration.md#raw-sql));
 
 | Table | Rows |
 | --- | --- |
-| `records` | one per record: the columns of [Records](#records) and of each kind (`sched`, `due`, `window_rrule`, `anchor`, `days`, `repeat`, `snoozed_until`, `skips`, `backlog`, `escalation`; `state`, `accepted_on`, `task_keys`, `synced_tags`; `session_id`, `opened_at`, `closed_at`, `reason`, `no_summary`, `title_hint`; …), `tags` a `text[]`, `private` (hidden from the team: written by a trigger from the scope, never by hand) |
+| `records` | one per record: the columns of [Records](#records) and of each kind (`sched`, `due`, `window_rrule`, `anchor`, `days`, `repeat`, `snoozed_until`, `skips`, `backlog`, `escalation`; `state`, `accepted_on`, `task_keys`, `synced_tags`; `session_id`, `opened_at`, `closed_at`, `reason`, `no_summary`, `title_hint`; `git_commit`, `pull_only`; …), `tags` a `text[]`, `private` (hidden from the team: written by a trigger from the scope, never by hand) |
 | `events` | one per event: `record_id`, `kind`, `at`, `note`, `payload` (JSON text: `payload::jsonb`), `session`, `skip_window` (a skip's window, one skip per window) |
 | `links` | one per relationship: `a`, `type`, `b` (`kb link A TYPE B`), `created_at`, `origin` |
 | `postings`, `field_lengths` | the search index: a term's count per record and field, each field's length, the record's `private`; written by a trigger from the record's text, so a raw `UPDATE` is indexed as it commits |

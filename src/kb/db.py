@@ -26,7 +26,7 @@ from kb.config import HANDLE_RE, Config, Server
 COUNTER_NAME = "record"
 # ids 1..264 were reserved for the migrated state.md items; the first next_id() returns 265
 COUNTER_START = 264
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 # the scope that is always private; a project scope is private when private_scopes names it
 PERSONAL = "personal"
 # the group every developer's role is in: read-only access to every other kb_* database
@@ -254,6 +254,10 @@ TABLES = (
         reason text,
         no_summary boolean NOT NULL DEFAULT false,
         title_hint text,
+        -- an update task (docs/adr/0016): the commit that added its note to the default
+        -- branch, and whether pulling that commit is the whole update
+        git_commit text,
+        pull_only boolean,
         -- hidden from the team: written by the trigger records_private from the scope, never
         -- by hand (docs/adr/0014)
         private boolean NOT NULL DEFAULT false
@@ -326,7 +330,8 @@ TABLES = (
 
 # A version-1 database to version 2, run before TABLES (whose records_view then comes back with
 # the policy's column): the private column, the index's `personal` renamed. records_private
-# writes the column afterwards (rederive_private). Each step is safe to run twice.
+# writes the column afterwards (rederive_private). Version 3: an update task's commit and
+# pull_only (docs/adr/0016). Each step is safe to run twice.
 RENAME_PERSONAL = """DO $u$ BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
                AND table_name = '{table}' AND column_name = 'personal') THEN
@@ -339,6 +344,10 @@ UPGRADES: dict[int, tuple[str, ...]] = {
         RENAME_PERSONAL.format(table="postings"),
         RENAME_PERSONAL.format(table="field_lengths"),
         "DROP INDEX IF EXISTS records_view",
+    ),
+    3: (
+        "ALTER TABLE records ADD COLUMN IF NOT EXISTS git_commit text",
+        "ALTER TABLE records ADD COLUMN IF NOT EXISTS pull_only boolean",
     ),
 }
 

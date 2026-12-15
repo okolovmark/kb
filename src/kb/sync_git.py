@@ -1,18 +1,22 @@
 """kb sync git: a repository's decision records, ``docs/adr/<number>-<slug>.md``, into
-read-only ``adr`` records of the source's scope, and its domain glossary (``CONTEXT.md``) into
-read-only ``term`` records, one per term (kb.glossary).
+read-only ``adr`` records of the source's scope, its domain glossary (``CONTEXT.md``) into
+read-only ``term`` records, one per term (kb.glossary), and its update notes
+(``.kb/updates/<date>-<slug>.md``) into loud tasks (kb.updates).
 
 The files are read at ``origin/<default branch>`` as the checkout last fetched it, through git
-itself: the sync never fetches, and never reads the working tree or another branch, so a record
-in kb is one merged to the default branch. Each decision record file carries a YAML front
-matter with its state and links (docs/adr/0011-kb-holds-every-decision-record.md); the glossary
-is read per term (docs/adr/0012-the-glossary-stays-in-git-and-kb-reads-it-per-term.md).
+itself: the sync never reads the working tree or another branch, so a record in kb is one merged
+to the default branch, and it fetches only when asked (``--fetch``). Each decision record file
+carries a YAML front matter with its state and links
+(docs/adr/0011-kb-holds-every-decision-record.md); the glossary is read per term
+(docs/adr/0012-the-glossary-stays-in-git-and-kb-reads-it-per-term.md); an update note is a task
+until the checkout holds its commit (docs/adr/0016).
 """
 
 import datetime as dt
+import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -29,6 +33,11 @@ HEADING = re.compile(r"^#\s+(?:ADR[- ]?)?(?:\d+(?:[.:]\s*|\s+|$))?(.*?)\s*$")
 FRONT_FIELDS = ("state", "date", "supersedes", "amends", "modules", "areas", "tasks")
 LIST_FIELDS = ("supersedes", "amends", "modules", "areas", "tasks")
 GIT_TIMEOUT = 30
+# the update notes: .kb/updates/2026-12-15-postgres-18.md; a README beside them is no note
+UPDATES_DIR = ".kb/updates"
+NOTE_FILE = re.compile(r"^\d{4}-\d{2}-\d{2}-[a-z0-9-]+\.md$")
+# seconds a --fetch may take before the sync goes on with what the checkout has
+FETCH_TIMEOUT = 10
 
 
 class SyncError(Exception):
@@ -48,6 +57,20 @@ class AdrFile:
 
 
 @dataclass(frozen=True)
+class NoteFile:
+    """One update note of ``.kb/updates`` at the default branch."""
+
+    name: str  # the file name, without .kb/updates/
+    text: str
+    # the commit that added it to the default branch, the oldest when it was added again
+    commit: str | None
+
+    @property
+    def stem(self) -> str:
+        return self.name.removesuffix(".md")
+
+
+@dataclass(frozen=True)
 class Fetched:
     """What one git source reads at the default branch."""
 
@@ -55,6 +78,8 @@ class Fetched:
     files: list[AdrFile] | None  # docs/adr; None when the source has no prefix
     # the glossary's text; None when the source names no glossary or the file is absent there
     glossary: str | None = None
+    notes: list[NoteFile] = field(default_factory=list)  # .kb/updates, every source reads it
+    path: Path | None = None  # the checkout
 
 
 def git(path: Path, *args: str, stdin: bytes | None = None) -> bytes:
@@ -87,19 +112,13 @@ def default_branch(path: Path) -> str:
     return ref.decode().strip()
 
 
-def read_files(path: Path, ref: str) -> list[AdrFile]:
-    """The Markdown files directly under ``docs/adr`` at *ref*, by name; none when the
-    directory is absent there."""
-    listed = git(path, "ls-tree", "-z", "--name-only", ref, "--", f"{ADR_DIR}/")
-    names = sorted(
-        n
-        for n in listed.decode().split("\0")
-        if n.endswith(".md") and n.count("/") == 2  # noqa: PLR2004
-    )
+def _blobs(path: Path, ref: str, names: list[str]) -> list[str]:
+    """The texts of the files *names* (paths in the repository) at *ref*, in their order, read
+    in one ``git cat-file --batch``."""
     if not names:
         return []
     batch = git(path, "cat-file", "--batch", stdin="".join(f"{ref}:{n}\n" for n in names).encode())
-    files: list[AdrFile] = []
+    texts: list[str] = []
     at = 0
     for name in names:
         end = batch.index(b"\n", at)
@@ -107,10 +126,105 @@ def read_files(path: Path, ref: str) -> list[AdrFile]:
         if len(header) != 3 or header[1] != "blob":  # noqa: PLR2004
             raise SyncError(f"git cat-file: unexpected answer for {name}: {' '.join(header)}")
         size = int(header[2])
-        text = batch[end + 1 : end + 1 + size].decode(errors="replace")
-        files.append(AdrFile(name.removeprefix(f"{ADR_DIR}/"), text))
+        texts.append(batch[end + 1 : end + 1 + size].decode(errors="replace"))
         at = end + 1 + size + 1
-    return files
+    return texts
+
+
+def _listed(path: Path, ref: str, directory: str) -> list[str]:
+    """The paths of the files directly under *directory* at *ref*, sorted; none when the
+    directory is absent there."""
+    listed = git(path, "ls-tree", "-z", "--name-only", ref, "--", f"{directory}/")
+    depth = directory.count("/") + 1
+    return sorted(n for n in listed.decode().split("\0") if n and n.count("/") == depth)
+
+
+def read_files(path: Path, ref: str) -> list[AdrFile]:
+    """The Markdown files directly under ``docs/adr`` at *ref*, by name; none when the
+    directory is absent there."""
+    names = [n for n in _listed(path, ref, ADR_DIR) if n.endswith(".md")]
+    texts = _blobs(path, ref, names)
+    return [AdrFile(n.removeprefix(f"{ADR_DIR}/"), t) for n, t in zip(names, texts, strict=True)]
+
+
+def added_by(path: Path, ref: str, directory: str) -> dict[str, str]:
+    """``{path: commit}``: the commit of *ref*'s history that added each file under
+    *directory*, the oldest when a file was added more than once. One ``git log``; renames are
+    not followed, so a renamed file was added by the commit that renamed it."""
+    out = git(
+        path,
+        "log",
+        "--diff-filter=A",
+        "--no-renames",
+        "--name-only",
+        "--format=format:%x00%H",
+        ref,
+        "--",
+        f"{directory}/",
+    ).decode()
+    added: dict[str, str] = {}
+    for chunk in out.split("\0"):
+        lines = [line for line in chunk.splitlines() if line.strip()]
+        if not lines:
+            continue
+        sha, names = lines[0].strip(), lines[1:]
+        for name in names:
+            added[name] = sha  # newest first: the last one written is the oldest add
+    return added
+
+
+def read_notes(path: Path, ref: str) -> list[NoteFile]:
+    """The update notes directly under ``.kb/updates`` at *ref* (``<YYYY-MM-DD>-<slug>.md``),
+    by name, each with the commit that added it; none when the directory is absent there."""
+    names = [n for n in _listed(path, ref, UPDATES_DIR) if NOTE_FILE.match(PurePosixPath(n).name)]
+    if not names:
+        return []
+    texts = _blobs(path, ref, names)
+    added = added_by(path, ref, UPDATES_DIR)
+    return [
+        NoteFile(PurePosixPath(n).name, t, added.get(n)) for n, t in zip(names, texts, strict=True)
+    ]
+
+
+def is_ancestor(path: Path, commit: str) -> bool:
+    """Whether the checkout's ``HEAD`` holds *commit*: ``git merge-base --is-ancestor``. A
+    commit the checkout does not know, or a checkout without a HEAD, holds nothing."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(path), "merge-base", "--is-ancestor", commit, "HEAD"],
+            capture_output=True,
+            check=False,
+            timeout=GIT_TIMEOUT,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return False
+    return done.returncode == 0
+
+
+def fetch_origin(path: Path) -> str | None:
+    """``git fetch --quiet origin <default branch>`` in the checkout, at most FETCH_TIMEOUT
+    seconds and never a prompt for credentials; None when it worked, else why it did not."""
+    try:
+        branch = default_branch(path).removeprefix("origin/")
+    except SyncError as exc:
+        return str(exc)
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(path), "fetch", "--quiet", "origin", branch],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=FETCH_TIMEOUT,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except subprocess.TimeoutExpired:
+        return f"git fetch origin {branch}: no answer in {FETCH_TIMEOUT} s"
+    except OSError as exc:
+        return f"git fetch origin {branch}: {exc}"
+    if done.returncode != 0:
+        message = done.stderr.decode(errors="replace").strip().splitlines()
+        return f"git fetch origin {branch}: {message[-1] if message else 'failed'}"
+    return None
 
 
 def read_glossary(path: Path, ref: str, file: str) -> str | None:
@@ -289,16 +403,22 @@ def write_meta(
 # --- sync -------------------------------------------------------------------------------
 
 
-def fetch(cfg: Config, source: GitSource) -> Fetched:
-    """The default branch of the source's checkout, its ``docs/adr`` files there when the source
-    has a prefix, and its glossary when it names one."""
+def checkout(cfg: Config, source: GitSource) -> Path:
+    """The source's checkout; a SyncError when there is none."""
     path = git_path(cfg, source)
     if path is None or not path.is_dir():
         raise SyncError(f"{path or source.path}: no such checkout")
+    return path
+
+
+def fetch(cfg: Config, source: GitSource) -> Fetched:
+    """The default branch of the source's checkout, its ``docs/adr`` files there when the source
+    has a prefix, its glossary when it names one, and its update notes."""
+    path = checkout(cfg, source)
     ref = default_branch(path)
     files = read_files(path, ref) if source.prefix else None
     text = read_glossary(path, ref, source.glossary) if source.glossary else None
-    return Fetched(ref, files, text)
+    return Fetched(ref, files, text, read_notes(path, ref), path)
 
 
 def upsert(

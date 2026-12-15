@@ -41,6 +41,10 @@ their own, and the database lets nobody else write it.
 - **The team's kbs, read-only.** `kb show ivan:369`, `kb search --user ivan …`, or
   `kb search --team …` across everyone's. The database enforces it: a role per developer, and
   row-level security hiding the personal records and the private projects from the rest.
+- **Updates the team must act on, tracked.** A pull request that needs every developer to do
+  something after the pull carries a note in `.kb/updates/`; each developer's kb makes it a loud
+  task, the assistant offers to do it, and the developer's own pull closes it. `kb updates --team`
+  shows who has not updated yet.
 - **Sessions are records too.** What you did, what it touched and what it opened form one subgraph.
 - **Context by area.** Records carry area tags from a vocabulary the project keeps in its own repo;
   `kb context <task>` lists what is known about those areas, and the rules for the kind of work
@@ -134,7 +138,8 @@ deleting anything, `skip` closes a missed window, `promote` ties a thread to a t
 the summary an assistant reads at session start, `context` lists what is known about a task's
 areas, `consolidate` proposes merges, condensing and archiving of knowledge records (and writes
 nothing), `tags` shows the vocabulary, `session` manages the session record, `sync odoo` and
-`sync git` pull tickets, decision records and a project's glossary in, `backup` and `restore`
+`sync git` pull tickets, decision records, a project's glossary and its update notes in,
+`updates` lists the open update tasks (`--team`: everyone's), `backup` and `restore`
 handle the dumps, `query` takes SQL, `passwd` changes your password on a team server, and
 `admin` adds and removes the team's developers and resets their passwords.
 
@@ -158,6 +163,12 @@ repository keeps beside the code. `kb sync git` reads the file from the default 
 read-only record per term, tagged with the areas the term names and linked to the tasks and
 decision records whose keys it mentions, so `kb context` hands an agent the words of a task's
 areas before the work starts.
+
+An **update task** is a task `kb sync git` makes from a note of a project's `.kb/updates/`, merged
+with the change it describes: loud from its first day, in every developer's own kb, and closed
+by the sync once the checkout's `HEAD` holds the commit that added the note (or by `kb done` when
+the note says there are steps after the pull). `kb updates` lists yours, `kb updates --team`
+everyone's.
 
 A **scope** is `global`, `personal`, or the name of a project directory you configured. What you see
 depends on where you stand: inside a project you see that project plus `global`, and `--scope
@@ -191,7 +202,7 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | `calendar.country` | `PH` | whose public holidays are not working days |
 | `escalation.*` | 14/7/2 calendar days, 5/10/15 working days | when each schedule starts speaking up |
 | `sources.odoo.<name>.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them, and the project's decision records; one source per Odoo, each bound to a scope |
-| `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records (with a `prefix`) and its glossary as terms (`glossary`, `CONTEXT.md` by default), from the default branch; one source per scope; `kb scope adr NAME PREFIX --git` and `kb scope glossary NAME` write one |
+| `sources.git.<name>.enabled` | `false` | pull a repository's `docs/adr` in as decision records (with a `prefix`), its glossary as terms (`glossary`, `CONTEXT.md` by default) and its update notes (`.kb/updates`) as loud tasks, from the default branch; one source per scope; `kb scope adr NAME PREFIX --git` and `kb scope glossary NAME` write one |
 | `adr.prefixes` | empty | scope to key prefix: `kb add --kind adr` there issues `<prefix>-ADR-<n>`; `kb scope adr NAME PREFIX` writes one |
 | `adr.stale_hours` | `24` | how old a synced copy of decision records may be before `kb adr check` and the reads call it unavailable |
 | `server.host`, `server.user` | empty | the team server and your handle; `kb-setup` writes them |
@@ -217,9 +228,9 @@ your own machine, either way ([docs/install.md](docs/install.md#moving-between-a
 ## More
 
 - [docs/model.md](docs/model.md) — records, tags, duplicates, schedules, urgency, decision records,
-  glossary terms, sessions
+  glossary terms, update tasks, sessions
 - [docs/configuration.md](docs/configuration.md) — every config key, `.kb/tags.toml`, the Odoo and
-  git sources, the glossary file
+  git sources, the glossary file, update notes
 - [docs/install.md](docs/install.md) — what is written where, upgrading, footprint
 - [docs/server.md](docs/server.md) — the team server: setting it up, developers, backups, alerts
 - [docs/migration.md](docs/migration.md) — moving from the local Neo4j store

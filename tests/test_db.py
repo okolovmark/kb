@@ -187,7 +187,9 @@ $f$"""
 
 def downgrade_to_v1(env) -> None:
     """The database as version 1 left it: no private column, flag or table, the index's
-    column called personal, the policies on the scope, version 1 in meta."""
+    column called personal, the policies on the scope, no update task columns, version 1 in
+    meta."""
+    env.sql("ALTER TABLE records DROP COLUMN git_commit, DROP COLUMN pull_only")
     for table in db.DERIVED_TABLES:
         env.sql(f"DROP POLICY IF EXISTS team_read ON {table}")
     env.sql("DROP TRIGGER records_private ON records")
@@ -221,7 +223,8 @@ def downgrade_to_v1(env) -> None:
 
 def test_bootstrap_upgrades_a_version_1_database_in_place(kb_env):
     """kb-setup on a version-1 database: every record kept, personal ones private, the index's
-    flag renamed and still right, the team's policies on the flag, version 2 in meta."""
+    flag renamed and still right, the team's policies on the flag, an update task's columns
+    (version 3), the current version in meta."""
     insert(kb_env, 1, title="Shared stock note")
     insert(kb_env, 2, scope="personal", title="Personal stock note")
     downgrade_to_v1(kb_env)
@@ -236,6 +239,11 @@ def test_bootstrap_upgrades_a_version_1_database_in_place(kb_env):
         assert db.schema_present(tx)
     flags = {r["id"]: r["private"] for r in kb_env.sql("SELECT id, private FROM records")}
     assert flags == {1: False, 2: True}
+    added = kb_env.sql(
+        "SELECT column_name AS c FROM information_schema.columns WHERE table_name = 'records' "
+        "AND column_name IN ('git_commit', 'pull_only') ORDER BY 1"
+    )
+    assert [r["c"] for r in added] == ["git_commit", "pull_only"]
     by_record = {
         r["record_id"]: r["flags"]
         for r in kb_env.sql(

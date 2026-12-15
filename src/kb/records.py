@@ -127,6 +127,10 @@ class Record:
     reason: str | None = None
     no_summary: bool = False
     title_hint: str | None = None
+    # an update task (docs/adr/0016): the commit that added its note to the default branch, and
+    # whether pulling it is the whole update (the sync closes the task once HEAD holds it)
+    git_commit: str | None = None
+    pull_only: bool | None = None
     # hidden from the team: the scope personal or one made private (docs/adr/0014); the
     # database writes it from the scope
     private: bool = False

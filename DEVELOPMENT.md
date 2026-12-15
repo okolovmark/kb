@@ -4,7 +4,7 @@ Building, testing and changing kb, and where the code lives. Back to the [README
 
 ```sh
 nix develop                           # Python 3.14 venv: kb editable from src/, pytest, ruff, uv; PostgreSQL 18 and openssl on PATH; KB_PG_BIN set
-pytest                                # 442 tests; one throwaway PostgreSQL per run on a unix socket in a temp dir, ~60 s
+pytest                                # 461 tests; one throwaway PostgreSQL per run on a unix socket in a temp dir, ~60 s
 ruff check . && ruff format --check .
 claude plugin test claude-plugin      # the Claude Code plugin; claude plugin validate claude-plugin checks its manifest and hooks
 uv lock                               # after editing dependencies; uv.lock is what the flake builds (UV_NO_SYNC=1 in the shell)
@@ -32,7 +32,9 @@ second PostgreSQL on the files it renders, TLS and all; the scope's `.kb/tags.to
 meet the refusal. The fake Odoo of `test_sync_odoo.py` has no `project.decision.record` unless a
 test installs it (the `odoo_adr` fixture), so every older sync test is also the case of an Odoo
 without decision records; the git tests of `test_adr.py` and `test_glossary.py` push to a bare
-`origin` in the test's temporary directory and clone it into the `proj` checkout.
+`origin` in the test's temporary directory and clone it into the `proj` checkout, and so do those
+of `test_updates.py`, which pull it into the checkout's `HEAD` to close an update task; its team
+test reads ivan's kb and a database `kb_stale` whose `records` predate update notes.
 `test_local.py` runs `kb-setup --local` for real in a home of its own under `/tmp` (short, for
 the socket path): `initdb` and PostgreSQL run, `systemctl` is faked and its `enable --now` starts
 the cluster as the unit's `kb postgres` would; the move between the team server and a local kb
@@ -53,7 +55,8 @@ src/kb/            cli.py (click group, every command), setup.py (kb-setup), con
                    links, the BM25 search, task bookkeeping),
                    similar.py (duplicate check), tags.py (vocabulary), consolidate.py (proposals),
                    urgency.py (levels, pure), calendar.py (working days, today), sync_odoo.py,
-                   sync_git.py (docs/adr and the glossary at the default branch), adr.py
+                   sync_git.py (docs/adr, the glossary and the update notes at the default
+                   branch; --fetch), updates.py (update notes as loud tasks, kb updates), adr.py
                    (decision records: keys, the upsert both syncs share), adr_check.py
                    (whether a scope's copy of them can be read), glossary.py
                    (CONTEXT.md read per term), changes.py (a sync's change lines),
@@ -62,7 +65,8 @@ tests/             pytest; conftest starts the throwaway PostgreSQL and adds the
 server/            the team server: a system-manager flake (module.nix: the units that run
                    kb-server and PostgreSQL), server.toml.example; nix build ./server#systemConfigs.default
 docs/              install.md, configuration.md, model.md, server.md, migration.md, adr/ (decision records)
-claude-plugin/     the Claude Code plugin: hooks/ (standup pane with notices, session journal),
+claude-plugin/     the Claude Code plugin: hooks/ (standup pane with notices, session journal,
+                   a toast per new update task every 30 minutes),
                    skills/kb-consolidate (review and apply kb consolidate with the user)
 .github/workflows/ ci.yml: nix build, pytest, ruff; the plugin's validate and tests
 ```
