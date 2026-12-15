@@ -14,6 +14,8 @@ uv lock                               # after editing dependencies; uv.lock is w
 resolves `$REPO_ROOT/src`); `pytest` finds `src/` through `pythonpath` in pyproject.toml from any cwd.
 `nix build` reads the git tree, not the working directory: a new file is invisible to it until
 `git add`, and the build succeeds without it (the wrapper then fails on import).
+Only a failed test keeps its temp dir (`tmp_path_retention_policy` in pyproject.toml): Nix never
+removes the fresh `TMPDIR` each `nix develop` makes, so pytest's pruning of old runs never applies.
 
 The tests share one PostgreSQL, set up as the team server is: `kb_team` and `kb_admin` by
 `admin.init_roles`, then the developer `mark` (the CLI's user) by `admin.add_user`, which makes

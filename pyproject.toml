@@ -37,6 +37,10 @@ packages = ["src/kb"]
 testpaths = ["tests"]
 # resolved against this file's directory, so pytest imports src/ from any cwd
 pythonpath = ["src"]
+# Only a failed test keeps its temp dir. Each `nix develop` gets a fresh TMPDIR that Nix never
+# removes, so pytest's pruning of old runs never applies, and every passing run would leave
+# ~470 MB behind (a PostgreSQL data dir per server test) on what is often a RAM-backed /tmp.
+tmp_path_retention_policy = "failed"
 
 [tool.ruff]
 line-length = 100
