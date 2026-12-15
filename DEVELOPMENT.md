@@ -10,6 +10,10 @@ claude plugin test claude-plugin      # the Claude Code plugin; claude plugin va
 uv lock                               # after editing dependencies; uv.lock is what the flake builds (UV_NO_SYNC=1 in the shell)
 ```
 
+CI (`.github/workflows/ci.yml`) runs `nix build`, pytest, ruff and the plugin's validate and tests
+on every pull request and every push to main; the plugin job pins its Claude Code binary
+(`CLAUDE_CODE_VERSION`), the test kit, and checks it against the release manifest.
+
 `nix develop` outside the checkout needs `REPO_ROOT=/path/to/kb` exported (the editable install
 resolves `$REPO_ROOT/src`); `pytest` finds `src/` through `pythonpath` in pyproject.toml from any cwd.
 `nix build` reads the git tree, not the working directory: a new file is invisible to it until
@@ -60,4 +64,5 @@ server/            the team server: a system-manager flake (module.nix: the unit
 docs/              install.md, configuration.md, model.md, server.md, migration.md, adr/ (decision records)
 claude-plugin/     the Claude Code plugin: hooks/ (standup pane with notices, session journal),
                    skills/kb-consolidate (review and apply kb consolidate with the user)
+.github/workflows/ ci.yml: nix build, pytest, ruff; the plugin's validate and tests
 ```
