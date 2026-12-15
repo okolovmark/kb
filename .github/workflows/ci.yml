@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  kb:
+    name: build, tests, ruff
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: nix build (the package the install docs give)
+        run: |
+          nix build
+          ./result/bin/kb --version
+          ./result/bin/kb-setup --help > /dev/null
+          ./result/bin/kb-server --help > /dev/null
+      # one throwaway PostgreSQL per run from the dev shell; the server tests run their own
+      - name: pytest
+        run: nix develop --command pytest
+      - name: ruff
+        run: nix develop --command bash -c 'ruff check . && ruff format --check .'
+
+  plugin:
+    name: Claude Code plugin tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # the binary is the test kit (claude-code/testing): bump it on purpose, not by drift
+      CLAUDE_CODE_VERSION: 2.1.299
+    steps:
+      - uses: actions/checkout@v4
+      - name: Claude Code binary (pinned, checked against the release manifest)
+        run: |
+          base=https://downloads.claude.ai/claude-code-releases/$CLAUDE_CODE_VERSION
+          # no --retry-delay: curl backs off 1s, 2s, 4s ... and waits out a 429's Retry-After
+          get() { curl -fsSL --retry 6 --retry-all-errors --retry-max-time 300 "$@"; }
+          get "$base/linux-x64/claude" -o "$RUNNER_TEMP/claude"
+          echo "$(get "$base/manifest.json" | jq -r '.platforms["linux-x64"].checksum')  $RUNNER_TEMP/claude" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/claude"
+      - name: claude plugin test claude-plugin
+        run: |
+          "$RUNNER_TEMP/claude" plugin validate claude-plugin
+          "$RUNNER_TEMP/claude" plugin test claude-plugin
