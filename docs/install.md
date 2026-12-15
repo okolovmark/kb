@@ -172,7 +172,8 @@ renamed copy inside it is still found and refused), run `kb-setup --local` and `
 dump.
 A release that changes the schema makes `kb status` exit 1 with `schema: missing or older than
 this kb, run kb-setup` until `kb-setup` runs; a teammate's kb that has not been upgraded yet is
-still readable.
+still readable, though `kb updates --team` names one without the columns of update tasks
+(schema 3) unreadable.
 
 ## Footprint
 

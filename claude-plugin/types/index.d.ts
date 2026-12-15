@@ -26,6 +26,15 @@ export type KbNotice = {
   body: string
 }
 
+// One open update of `kb --json updates`: a note of the project's .kb/updates the checkout has not
+// pulled yet, or whose steps after the pull are not done
+export type KbUpdate = {
+  id: number
+  title: string
+  created: string
+  pullOnly: boolean
+}
+
 // `kb --json show <ref>`, as much of it as the node pane draws
 export type KbNode = {
   id: number
@@ -79,6 +88,8 @@ declare module 'claude-code' {
       view: number | null
       showOthers: boolean
       journal: Journal
+      // the open updates this session has toasted, by task id: each is toasted once
+      toasted: number[]
     }
   }
 }

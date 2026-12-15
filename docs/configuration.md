@@ -1,8 +1,8 @@
 # Configuration
 
 Every key of `config.toml`, the environment variables that override it, a project's tag
-vocabulary, the optional Odoo and git sources (decision records and a domain glossary), and the
-key prefixes of decision records kept in kb. Back to the [README](../README.md).
+vocabulary, the optional Odoo and git sources (decision records, a domain glossary and update
+notes), and the key prefixes of decision records kept in kb. Back to the [README](../README.md).
 
 `~/.config/kb/config.toml`, override with `KB_CONFIG`. Missing file = defaults; unknown keys and
 wrong types are errors. `kb config init` writes this file, `kb config show` prints the effective
@@ -366,9 +366,10 @@ mount (a synced Drive folder) refuses chmod, so keep it on a local filesystem.
 ## Git sources
 
 One table per repository, `[sources.git.<name>]`, each bound to one kb scope: the decision
-records of a project in git mode (with a `prefix`) and the project's
-[domain glossary](#the-glossary) (with a `glossary`, `CONTEXT.md` by default). Keys a table
-leaves out come from the defaults above. `kb scope adr NAME PREFIX --git` and
+records of a project in git mode (with a `prefix`), the project's
+[domain glossary](#the-glossary) (with a `glossary`, `CONTEXT.md` by default) and its
+[update notes](#update-notes) (`.kb/updates`, read by every source). Keys a table leaves out
+come from the defaults above. `kb scope adr NAME PREFIX --git` and
 `kb scope glossary NAME` write one for you ([Registering a project](#registering-a-project)).
 
 ```toml
@@ -390,22 +391,29 @@ glossary = "docs/glossary.md"
 `kb sync git` syncs the enabled source bound to the scope of the current directory, with the
 same `--scope`, `--all`, `--dry-run` and `--json` as `kb sync odoo`: outside every scope, or in
 a scope no git source is bound to, it prints nothing and exits 0, so a project's session hook
-can run it beside `kb sync odoo`. Per source it reads the decision records first and then the
-glossary, in one transaction, and prints a line for each:
-`git: 11 decision records, 1 new, 0 updated, 0 archived` when the source has a prefix and
-`git: 16 terms, 1 new, 2 updated, 0 archived` when it has a glossary (`git (<name>): …` with
-more than one source enabled), with `skipped: <what> (<why>); …` after the counts when
-something was skipped and, on the terms line, `warnings: …` when the file holds lines kb could
-not read. A source with a prefix whose repository has no glossary file prints the decision
-record line alone, until the missing file archives terms; without a prefix the terms line ends
-in `no CONTEXT.md at origin/main`. Under `--json` the decision records' counts stay at the top
-level and the terms' are under `terms` (with `warnings` and `missing`). A failure is one line
-on stderr, the next source still runs, and the exit is 0.
+can run it beside `kb sync odoo`. Per source it reads the decision records first, then the
+glossary, then the update notes, in one transaction, and prints a line for each:
+`git: 11 decision records, 1 new, 0 updated, 0 archived` when the source has a prefix,
+`git: 16 terms, 1 new, 2 updated, 0 archived` when it has a glossary and
+`git: 3 update notes, 1 new, 0 updated, 1 closed, 0 archived` when the repository has notes or
+the sync changed an update task (`git (<name>): …` with more than one source enabled), with
+`skipped: <what> (<why>); …` after the counts when something was skipped and, on the terms line,
+`warnings: …` when the file holds lines kb could not read. A source with a prefix whose
+repository has no glossary file prints the decision record line alone, until the missing file
+archives terms; without a prefix the terms line ends in `no CONTEXT.md at origin/main`. Under
+`--json` the decision records' counts stay at the top level, the terms' are under `terms` (with
+`warnings` and `missing`) and the update notes' under `updates` (`count`, `created`, `updated`,
+`closed`, `archived`, `skipped`, `changes`). A failure is one line on stderr, the next source
+still runs, and the exit is 0.
 
 The sync reads the files with git itself, at `origin/<default branch>` as the checkout last
 fetched it: the default branch is `refs/remotes/origin/HEAD`, which a clone sets (`git remote
-set-head origin --auto` sets it on a checkout that lacks it). It never fetches, and never reads
-the working tree, a local commit or another branch. Each Markdown file directly under `docs/adr`
+set-head origin --auto` sets it on a checkout that lacks it). It never reads the working tree, a
+local commit or another branch, and fetches only with `--fetch`: `git fetch --quiet origin
+<default branch>` in the checkout first, at most 10 seconds and never a prompt for credentials.
+A failed fetch is one line on stderr, `kb sync git: fetch failed, reading what the checkout has:
+<why>`, the sync goes on, and the exit stays 0; under `--json` each source carries
+`fetch: {ok, error}`. Each Markdown file directly under `docs/adr`
 whose name starts with its number (`0011-<slug>.md`) is a record, `<prefix>-ADR-<number>`; a
 README or a template is not. The title is the first `#` heading without its number (the slug's
 words without a heading), the body what follows it. The front matter, between the first two
@@ -481,6 +489,44 @@ What is left of a sales order once part of it shipped. See SHOP-ADR-3.
   (`skipped: Quotation (twice)`, both left out and the record kept as it is), and a line that
   starts with `**` but is no term heading (`warnings: line 12 is no term heading: …`, a
   definition on the heading's own line or a missing colon), whose term is not read.
+
+### Update notes
+
+A pull request that the project's developers must act on (a new dependency, a dump to restore, a
+setup script to run again) carries a note in `.kb/updates/` of the repository, merged with the
+change. `kb sync git` reads the notes at the default branch, like `docs/adr`, and makes each one
+a task in the developer's own kb, loud from the day it arrives
+([model.md](model.md#update-tasks), [adr/0016](adr/0016-environment-updates-are-notes-in-the-project-repository.md)).
+
+```markdown
+---
+title: Move the dev database to PostgreSQL 18
+summary: the dev shell now starts PostgreSQL 18
+pull_only: false
+---
+The dev shell starts PostgreSQL 18 from this commit on. After the pull:
+
+1. `nix develop`, once: it builds the new server.
+2. Restore the latest dump into it: `scripts/restore-dump.sh`.
+```
+
+- **The file**: `.kb/updates/<YYYY-MM-DD>-<slug>.md`, the slug lower case letters, digits and
+  `-`, directly in the directory; any other file there (a `README.md`) is not a note. The file
+  name is the note's identity.
+- **The front matter**, the same flat mapping as a decision record's: `title`, one line,
+  required; `summary`, one line; `pull_only`, `true` (the default: pulling the commit is the
+  whole update) or `false` (steps follow the pull, so only `kb done` closes the task). A file
+  without a front matter, without a title, with another key or a `pull_only` that is neither
+  `true` nor `false` is skipped and named (`skipped: <file> (<why>)`); its task stays as it is.
+- **The body** is the instruction, written to the assistant that will do the update: what
+  changed and what to run after the pull. It is the task's body.
+- **The commit**: the one that added the file to the default branch (the oldest, when it was
+  added again; a renamed file is a new note), recorded on the task when the sync creates it.
+- **What the sync does**: a new note is a new task; an edited note rewrites the title, summary,
+  body and `pull_only` of an open task; a note gone from the branch archives its open task
+  (`gone from origin/main`); a task done or archived is never touched again. Then each open task
+  with `pull_only` whose commit the checkout's `HEAD` holds (`git merge-base --is-ancestor`) is
+  closed: a `done` event, `pulled: HEAD holds <commit>`.
 
 ## Decision records
 

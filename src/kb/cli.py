@@ -38,6 +38,7 @@ from kb import (
     sync_git,
     sync_odoo,
     tags,
+    updates,
     urgency,
 )
 from kb import (
@@ -2384,6 +2385,103 @@ def notices_dismiss(app: App, ref: str, scope_flag: str | None) -> None:
     emit_record(app, rec, "  · dismissed")
 
 
+def update_line(entry: dict[str, Any], ref: str) -> str:
+    """``[id] title  · <created>, pull only | steps after the pull``."""
+    return f"[{ref}] {entry['title']}  · {entry['created']}, {updates.kind_of(entry['pull_only'])}"
+
+
+def team_updates(app: App, scopes: list[str] | None) -> list[dict[str, Any]]:
+    """Every developer's open update tasks, yours from your own kb, the others' read through the
+    team's read-only access: one block each by handle, ``readable`` false with the reason for a
+    kb that cannot be read."""
+    cfg = app.cfg
+    me = cfg.server.user
+    with app.connect() as conn, db.transaction(conn, read_only=True) as tx:
+        own = updates.open_updates(tx, scopes)
+        handles = {db.handle_of(d) for d in db.team_databases(tx)} | {me}
+    blocks: list[dict[str, Any]] = []
+    for handle in sorted(handles):
+        if handle == me:
+            found = own
+        else:
+            try:
+                with app.connect(handle) as conn, db.transaction(conn, read_only=True) as tx:
+                    found = updates.open_updates(tx, scopes)
+            except (*DB_ERRORS, OSError) as exc:
+                blocks.append({"user": handle, "readable": False, "error": updates.unreadable(exc)})
+                continue
+        prefix = "" if handle == me else f"{handle}:"
+        blocks.append(
+            {
+                "user": handle,
+                "readable": True,
+                "updates": [
+                    {**updates.entry(rec, cfg), "ref": f"{prefix}{rec.id}"} for rec in found
+                ],
+            }
+        )
+    return blocks
+
+
+def team_lines(blocks: list[dict[str, Any]]) -> list[str]:
+    """A block per developer: ``<handle>: up to date``, ``<handle>: unreadable: <why>``, or
+    ``<handle>: n open`` and a line per update."""
+    lines: list[str] = []
+    for block in blocks:
+        if not block["readable"]:
+            lines.append(f"{block['user']}: unreadable: {block['error']}")
+            continue
+        found = block["updates"]
+        if not found:
+            lines.append(f"{block['user']}: up to date")
+            continue
+        lines.append(f"{block['user']}: {len(found)} open")
+        lines += [f"  {update_line(e, e['ref'])}" for e in found]
+    return lines
+
+
+@main.command(
+    "updates",
+    help="Open update tasks: the notes of the project's .kb/updates (kb sync git) whose commit "
+    "this checkout does not hold yet, or whose steps after the pull are not done; kb show <id> "
+    "has the instructions. --team: every developer's, read-only, a block each. Exit 0 always.",
+)
+@click.option(
+    "--scope", "scope_flag", help="View: S plus global; default: the cwd scope, else all."
+)
+@click.option("--team", is_flag=True, help="Every developer of the team, read-only.")
+@json_option
+@pass_app
+def updates_cmd(app: App, scope_flag: str | None, team: bool) -> None:
+    """Exit 0 always, as the session hooks call it: an error is one stderr line, or
+    ``{"error", "updates": []}`` (``"team": []`` with --team) under --json."""
+    cfg = app.cfg
+    if team and cfg.server.local:
+        raise click.ClickException("local mode has no team server: kb updates without --team")
+    scopes, label = view_scopes(cfg, scope_flag)
+    today = calendar.today(cfg)
+    head = f"kb updates {today} ({label})"
+    try:
+        if team:
+            blocks = team_updates(app, scopes)
+        else:
+            found = app.read(lambda tx: updates.open_updates(tx, scopes))
+    except (click.ClickException, *DB_ERRORS, OSError, ValueError) as exc:
+        message = exc.message if isinstance(exc, click.ClickException) else db.first_line(exc)
+        if app.as_json:
+            click.echo(json.dumps({"error": message, "team" if team else "updates": []}))
+        else:
+            click.echo(f"kb updates: {message}", err=True)
+        return
+    base = {"date": today.isoformat(), "scope": label}
+    if team:
+        app.emit({**base, "team": blocks}, "\n".join([f"{head}, the team", *team_lines(blocks)]))
+        return
+    entries = [updates.entry(rec, cfg) for rec in found]
+    lines = [update_line(e, str(e["id"])) for e in entries] or ["no open updates"]
+    app.emit({**base, "updates": entries}, "\n".join([head, *lines]))
+
+
 @main.command(help="Spell out how a task's level is computed today.")
 @click.argument("ref")
 @scope_option
@@ -3134,31 +3232,43 @@ def _record_sync_failure(
         )
 
 
+GitResults = tuple[adr.Result | None, glossary.Result | None, updates.Result]
+
+
 class _GitDryRun(Exception):  # noqa: N818 - a rollback carrying its result, not an error
     """Raised inside a git sync's transaction to roll it back with the results in hand."""
 
-    def __init__(self, decisions: adr.Result | None, terms: glossary.Result | None) -> None:
+    def __init__(self, results: GitResults) -> None:
         super().__init__("dry run")
-        self.decisions = decisions
-        self.terms = terms
+        self.results = results
 
 
 @sync.command(
     "git",
-    help="Upsert the decision records of a repository's docs/adr and the terms of its glossary "
-    "(CONTEXT.md), read at origin/<default branch> without a fetch, from the source bound to "
-    "the cwd scope; exit 0 on any failure.",
+    help="Upsert the decision records of a repository's docs/adr, the terms of its glossary "
+    "(CONTEXT.md) and its update notes (.kb/updates) as loud tasks, read at "
+    "origin/<default branch>, from the source bound to the cwd scope; close the update tasks "
+    "whose commit HEAD holds; exit 0 on any failure.",
 )
 @click.option(
     "--dry-run",
     is_flag=True,
     help="Print what one sync would change, record by record, and write nothing.",
 )
+@click.option(
+    "--fetch",
+    "do_fetch",
+    is_flag=True,
+    help="git fetch origin <default branch> first (10 s at most); a failed fetch is one line "
+    "on stderr and the sync reads what the checkout has.",
+)
 @click.option("--scope", "scope_flag", help="The source bound to this scope; default: the cwd's.")
 @click.option("--all", "every", is_flag=True, help="Every enabled source, one after the other.")
 @json_option
 @pass_app
-def sync_git_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) -> None:
+def sync_git_cmd(
+    app: App, dry_run: bool, do_fetch: bool, scope_flag: str | None, every: bool
+) -> None:
     """The enabled git source bound to the cwd scope (``--scope``'s): none is silent, as a
     session hook runs this in every project. ``--all``: every enabled source. A failure is one
     stderr line per source, the next one still runs, and the exit is 0."""
@@ -3174,7 +3284,7 @@ def sync_git_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) -
             click.echo(f"kb sync git: no enabled source has the scope {scope_flag!r}", err=True)
     label = len(cfg.sources.enabled_git()) > 1
     outcomes = [
-        _sync_git_source(app, name, source, at, dry_run=dry_run, label=label)
+        _sync_git_source(app, name, source, at, dry_run=dry_run, label=label, do_fetch=do_fetch)
         for name, source in chosen.items()
     ]
     if app.as_json:
@@ -3190,21 +3300,50 @@ def sync_git_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) -
         click.echo(text)
 
 
+def _git_fetch(cfg: Config, source: GitSource, head: str) -> dict[str, Any]:
+    """``--fetch``: the source's checkout fetched from origin; a failure is one stderr line,
+    and the sync goes on with what the checkout has."""
+    try:
+        error = sync_git.fetch_origin(sync_git.checkout(cfg, source))
+    except sync_git.SyncError as exc:
+        error = str(exc)
+    if error is not None:
+        click.echo(
+            f"kb sync {head}: fetch failed, reading what the checkout has: {error}", err=True
+        )
+    return {"ok": error is None, "error": error}
+
+
 def _sync_git_source(
-    app: App, name: str, source: GitSource, at: dt.datetime, *, dry_run: bool, label: bool
+    app: App,
+    name: str,
+    source: GitSource,
+    at: dt.datetime,
+    *,
+    dry_run: bool,
+    label: bool,
+    do_fetch: bool = False,
 ) -> tuple[list[str] | None, dict[str, Any]]:
-    """One git source's sync, its decision records (with a prefix) and then its glossary (when
-    it names one) in one transaction: its lines and JSON; a failure gives None for the lines,
-    the error in the JSON and one stderr line. A source with a prefix says nothing of a
-    glossary file its repository lacks, until that archives terms."""
+    """One git source's sync, its decision records (with a prefix), its glossary (when it
+    names one) and its update notes in one transaction: its lines and JSON; a failure gives
+    None for the lines, the error in the JSON and one stderr line. A source with a prefix says
+    nothing of a glossary file its repository lacks, until that archives terms; a repository
+    without update notes says nothing of them."""
     cfg = app.cfg
     head = f"git ({name})" if label else "git"
-    tag = {"source": name, "scope": source.scope}
+    tag: dict[str, Any] = {"source": name, "scope": source.scope}
+    if do_fetch:
+        tag["fetch"] = _git_fetch(cfg, source, head)
+    today = calendar.today(cfg)
     try:
         fetched = sync_git.fetch(cfg, source)
         ref = fetched.ref
+        path = fetched.path
 
-        def work(tx: Tx) -> tuple[adr.Result | None, glossary.Result | None]:
+        def holds(commit: str) -> bool:
+            return path is not None and sync_git.is_ancestor(path, commit)
+
+        def work(tx: Tx) -> GitResults:
             decisions = terms = None
             if fetched.files is not None:
                 decisions = sync_git.upsert(
@@ -3214,8 +3353,18 @@ def _sync_git_source(
                 terms = sync_git.upsert_terms(
                     tx, fetched.glossary, cfg, source, ref=ref, at=at, session=app.session
                 )
+            notes = updates.upsert(
+                tx,
+                fetched.notes,
+                scope=source.scope,
+                where=ref,
+                today=today,
+                at=at,
+                session=app.session,
+                holds=holds,
+            )
             if dry_run:
-                raise _GitDryRun(decisions, terms)
+                raise _GitDryRun((decisions, terms, notes))
             sync_git.write_meta(
                 tx,
                 name,
@@ -3224,12 +3373,12 @@ def _sync_git_source(
                 error=None,
                 decisions=decisions.count if decisions is not None else None,
             )
-            return decisions, terms
+            return decisions, terms, notes
 
         try:
-            decisions, terms = app.write(work)
+            decisions, terms, notes = app.write(work)
         except _GitDryRun as planned:
-            decisions, terms = planned.decisions, planned.terms
+            decisions, terms, notes = planned.results
     except (
         sync_git.SyncError,
         click.ClickException,
@@ -3245,7 +3394,7 @@ def _sync_git_source(
         return None, {**tag, "error": message}
     new = {
         c.id: c.key
-        for result in (decisions, terms)
+        for result in (decisions, terms, notes)
         if result is not None
         for c in result.changes
         if c.kind == "new"
@@ -3260,19 +3409,22 @@ def _sync_git_source(
         shown, data["terms"] = _git_result(terms, head, new, dry_run=dry_run)
         if not (terms.missing and not terms.changes and decisions is not None):
             lines += shown
+    shown, data["updates"] = _git_result(notes, head, new, dry_run=dry_run)
+    if notes.said:
+        lines += shown
     if dry_run:
         data["dry_run"] = True
     return lines, data
 
 
 def _git_result(
-    result: adr.Result, head: str, new: dict[int, str], *, dry_run: bool
+    result: adr.Result | updates.Result, head: str, new: dict[int, str], *, dry_run: bool
 ) -> tuple[list[str], dict[str, Any]]:
     """The lines and JSON of one result of a git sync: its count line, and in a dry run a line
     per change, a new record's id (rolled back) named by its key."""
     if not dry_run:
         return [result.line(head)], result.to_json()
-    order = {"new": 0, "updated": 1, "archived": 2}
+    order = {"new": 0, "updated": 1, "closed": 2, "archived": 3}
 
     def named(text: str) -> str:
         return sync_odoo.RECORD_REF.sub(
