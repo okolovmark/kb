@@ -1,6 +1,6 @@
 [project]
 name = "kb"
-version = "1.0.0"
+version = "1.0.1"
 description = "Personal knowledge graph and todo on PostgreSQL"
 readme = "README.md"
 requires-python = ">=3.14"
