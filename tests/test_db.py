@@ -187,14 +187,17 @@ $f$"""
 
 def downgrade_to_v1(env) -> None:
     """The database as version 1 left it: no private column, flag or table, the index's
-    column called personal, the policies on the scope, no update task columns, version 1 in
-    meta."""
+    column called personal, the policies on the scope, no update task columns, no peer,
+    version 1 in meta."""
     env.sql("ALTER TABLE records DROP COLUMN git_commit, DROP COLUMN pull_only")
     for table in db.DERIVED_TABLES:
         env.sql(f"DROP POLICY IF EXISTS team_read ON {table}")
     env.sql("DROP TRIGGER records_private ON records")
     env.sql("DROP TRIGGER records_index_update ON records")  # it names the column
     env.sql("DROP FUNCTION kb_record_private()")
+    env.sql("DROP TRIGGER records_private_peer ON records")
+    env.sql("DROP FUNCTION kb_record_private_peer()")
+    env.sql("ALTER TABLE records DROP COLUMN peer")
     env.sql("DROP TABLE private_scopes")
     env.sql("ALTER TABLE records DROP COLUMN private")  # takes records_view with it
     env.sql(
@@ -224,7 +227,8 @@ def downgrade_to_v1(env) -> None:
 def test_bootstrap_upgrades_a_version_1_database_in_place(kb_env):
     """kb-setup on a version-1 database: every record kept, personal ones private, the index's
     flag renamed and still right, the team's policies on the flag, an update task's columns
-    (version 3), the current version in meta."""
+    (version 3), a direct task's peer and the policies that name it (version 4), the current
+    version in meta."""
     insert(kb_env, 1, title="Shared stock note")
     insert(kb_env, 2, scope="personal", title="Personal stock note")
     downgrade_to_v1(kb_env)
@@ -241,9 +245,9 @@ def test_bootstrap_upgrades_a_version_1_database_in_place(kb_env):
     assert flags == {1: False, 2: True}
     added = kb_env.sql(
         "SELECT column_name AS c FROM information_schema.columns WHERE table_name = 'records' "
-        "AND column_name IN ('git_commit', 'pull_only') ORDER BY 1"
+        "AND column_name IN ('git_commit', 'pull_only', 'peer') ORDER BY 1"
     )
-    assert [r["c"] for r in added] == ["git_commit", "pull_only"]
+    assert [r["c"] for r in added] == ["git_commit", "peer", "pull_only"]
     by_record = {
         r["record_id"]: r["flags"]
         for r in kb_env.sql(
@@ -260,9 +264,28 @@ def test_bootstrap_upgrades_a_version_1_database_in_place(kb_env):
     }
     assert set(quals) == set(db.DERIVED_TABLES)
     assert all("private" in q and "personal" not in q for q in quals.values()), quals
+    assert all("peer" in quals[t] for t in ("records", "events", "links")), quals
+    assert all("peer" not in quals[t] for t in ("postings", "field_lengths")), quals
     view = kb_env.value("SELECT indexdef FROM pg_indexes WHERE indexname = 'records_view'")
     assert "private" in view
     # and it now hides a project scope too
     with db.transaction(kb_env.conn) as tx:
         assert db.set_private(tx, "proj", True) == (True, 1)
     assert kb_env.value("SELECT count(*) FROM postings WHERE NOT private") == 0
+
+
+def test_bootstrap_refuses_a_database_newer_than_this_kb(kb_env):
+    """An older kb's kb-setup would write its triggers and policies over the newer ones."""
+    kb_env.sql(
+        "UPDATE meta SET props = jsonb_set(props, '{version}', %(v)s::jsonb) WHERE name = 'schema'",
+        v=str(db.SCHEMA_VERSION + 1),
+    )
+    try:
+        with pytest.raises(db.DbError, match="newer than this kb's"):
+            db.bootstrap_schema(kb_env.conn)
+    finally:
+        kb_env.sql(
+            "UPDATE meta SET props = jsonb_set(props, '{version}', %(v)s::jsonb) "
+            "WHERE name = 'schema'",
+            v=str(db.SCHEMA_VERSION),
+        )

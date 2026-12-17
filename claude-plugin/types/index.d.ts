@@ -35,6 +35,14 @@ export type KbUpdate = {
   pullOnly: boolean
 }
 
+// One open direct task of `kb --json inbox`: a task a teammate sent, loud from its first day
+// (docs/adr/0017)
+export type KbIncoming = {
+  id: number
+  from: string
+  title: string
+}
+
 // `kb --json show <ref>`, as much of it as the node pane draws
 export type KbNode = {
   id: number
@@ -90,6 +98,8 @@ declare module 'claude-code' {
       journal: Journal
       // the open updates this session has toasted, by task id: each is toasted once
       toasted: number[]
+      // the open direct tasks from teammates this session has toasted, by task id: each once
+      toastedIncoming: number[]
     }
   }
 }

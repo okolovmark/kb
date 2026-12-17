@@ -38,6 +38,7 @@ from kb import (
     sync_git,
     sync_odoo,
     tags,
+    team,
     updates,
     urgency,
 )
@@ -1035,6 +1036,12 @@ def hidden_line(count: int) -> str:
     return f"{count} linked records in other scopes (hidden)"
 
 
+def peer_suffix(rec: records.Record) -> str:
+    """`` (from ivan)`` after a direct task's title, `` (to petra)``; nothing after any other."""
+    note = team.peer_note(rec)
+    return f" ({note})" if note else ""
+
+
 def record_line(rec: records.Record, extra: str = "") -> str:
     slug = f"  ({rec.slug})" if rec.slug else ""
     return f"[{rid(rec.id)}] {records.display_title(rec)}{slug}{extra}"
@@ -1212,7 +1219,9 @@ def adr_prefix(
 @click.option("--anchor", metavar="DATE", help="Age anchor (default today).")
 @click.option("--days", type=click.Choice(records.DAYS), help="Default: work/off/any by scope.")
 @click.option("--escalation", metavar="JSON", help='e.g. {"whisper": 3, "loud": 1}.')
-@click.option("--source", type=click.Choice(records.SOURCES), default="manual", show_default=True)
+@click.option(
+    "--source", type=click.Choice(records.ADD_SOURCES), default="manual", show_default=True
+)
 @click.option("--external-id", help="e.g. KIO-1700 with --source odoo.")
 @click.option("--journal-ref", metavar="R", help="e.g. journal/2026-09-10.")
 @click.option(
@@ -1225,6 +1234,14 @@ def adr_prefix(
     "--draft",
     is_flag=True,
     help="--kind adr only: a draft decision record; without it the record is accepted.",
+)
+@click.option(
+    "--to",
+    "to",
+    metavar="HANDLE",
+    help="A direct task for another developer of the team: their kb takes a loud copy at its "
+    "next kb sync team, only the two of you read it, and it closes here when they close theirs "
+    "(kb sent lists them; docs/adr/0017).",
 )
 @json_option
 @pass_app
@@ -1255,30 +1272,54 @@ def add(
     journal_ref: str | None,
     distinct: bool,
     draft: bool,
+    to: str | None,
 ) -> None:
     """Check the tags, refuse when similar open records exist (unless --distinct), then create
     the record, its created event and any --link edges in one transaction. A decision record
-    (``--kind adr``) gets the next key of its scope's prefix: ``<prefix>-ADR-<n> <title>``."""
+    (``--kind adr``) gets the next key of its scope's prefix: ``<prefix>-ADR-<n> <title>``.
+    ``--to`` makes a direct task: an age task on the standup at once, loud after ten working
+    days, its addressee in ``peer``."""
     cfg = app.cfg
     scope = write_scope(cfg, scope_flag)
+    if to is not None:
+        check_direct(
+            cfg,
+            kind=kind,
+            schedule_flags={
+                "--due": due,
+                "--plan": plan,
+                "--window": window,
+                "--once": once,
+                "--repeat": repeat,
+                "--anchor": anchor,
+                "--days": days,
+                "--escalation": escalation,
+            },
+            source=source,
+            external_id=external_id,
+        )
     prefix = adr_prefix(app, kind, scope, draft=draft, source=source, external_id=external_id)
     scopes, _ = view_scopes(cfg, scope_flag)
     today = calendar.today(cfg)
     at = calendar.now(app.cfg)
     text = read_body(body, body_file) or ""
     with cli_errors():
-        schedule = build_schedule(
-            kind=kind,
-            scope=scope,
-            today=today,
-            due=due,
-            plan=plan,
-            window=window,
-            once=once,
-            repeat=repeat,
-            anchor=anchor,
-            days=days,
-            escalation=escalation,
+        schedule = (
+            team.sent_schedule(today)
+            if to is not None
+            else build_schedule(
+                kind=kind,
+                scope=scope,
+                today=today,
+                due=due,
+                plan=plan,
+                window=window,
+                once=once,
+                repeat=repeat,
+                anchor=anchor,
+                days=days,
+                escalation=escalation,
+            )
         )
         link_specs = [parse_link(spec) for spec in links]
         if slug and kind == "task":
@@ -1296,6 +1337,8 @@ def add(
 
         def work(tx: Tx) -> records.Record:
             current = app.current_session(tx, scopes, at)
+            if to is not None:
+                team.check_addressee(tx, cfg.server.user, to)
             found = similar.find(
                 tx,
                 similar.Corpus.load(tx),
@@ -1304,6 +1347,8 @@ def add(
                 kind=kind,
                 scopes=scopes,
             )
+            # the same text to another developer is a task of its own (docs/adr/0017)
+            found = [f for f in found if f.record.peer in (None, to)]
             if found and not distinct:
                 raise SimilarRecordsError(found)
             key, extra = external_id, None
@@ -1334,7 +1379,8 @@ def add(
                     if distinct
                     else None
                 ),
-                extra=extra,
+                origin=team.SENT if to is not None else None,
+                extra={**(extra or {}), "peer": to} if to is not None else extra,
             )
             for rel, ref in link_specs:
                 target = records.resolve(tx, ref, scopes)
@@ -1357,7 +1403,30 @@ def add(
         except SimilarRecordsError as refused:
             refuse_similar(app, refused.found)
             return
-    emit_record(app, rec)
+    emit_record(app, rec, peer_suffix(rec))
+
+
+def check_direct(
+    cfg: Config,
+    *,
+    kind: str,
+    schedule_flags: dict[str, Any],
+    source: str,
+    external_id: str | None,
+) -> None:
+    """``kb add --to``: a task of kb's own, with the schedule every direct task has."""
+    if cfg.server.local:
+        raise click.ClickException("local mode has no team server: a direct task needs one")
+    if kind != "task":
+        raise click.UsageError(f"--to sends a task, not a {kind}")
+    given = [flag for flag, value in schedule_flags.items() if value]
+    if given:
+        raise click.UsageError(
+            f"--to and {given[0]} are exclusive: a direct task is on the addressee's standup, "
+            "loud, from its first day"
+        )
+    if source != "manual" or external_id:
+        raise click.UsageError("--to sends a task of kb's own: no --source, no --external-id")
 
 
 @main.command(help="Append a dated paragraph to the body.")
@@ -1681,6 +1750,7 @@ def show(app: App, ref: str, wanted: tuple[str, ...], scope_flag: str | None) ->
     ]
     if rec.kind == "task":
         lines.append(f"schedule: {urgency.schedule_line(rec)}")
+        lines += [f"direct task: {team.peer_note(rec)}"] if rec.peer is not None else []
         if urgency_info and rec.done_at is None:
             lines.append(
                 f"urgency: {urgency.describe(urgency_info['level'], urgency_info['reason'])}"
@@ -2196,6 +2266,7 @@ def standup(
                         "name": r.name,
                         "reason": r.reason,
                         "title": r.task.title,
+                        "peer": team.peer_note(r.task),
                         "scope": r.task.scope,
                         "sched": r.task.sched,
                         "due": r.task.due.isoformat() if r.task.due else None,
@@ -2223,7 +2294,10 @@ def standup(
         f"{status['ok_at'] or 'an earlier sync'}: {status.get('error')}"
         for status in failed
     ]
-    lines += [f"[{r.task.id}] L{r.level} {r.name}  {r.task.title}  · {r.reason}" for r in shown]
+    lines += [
+        f"[{r.task.id}] L{r.level} {r.name}  {r.task.title}{peer_suffix(r.task)}  · {r.reason}"
+        for r in shown
+    ]
     if quiet:
         lines.append(f"+{quiet} quiet (whisper), kb next")
     if pending:
@@ -2482,6 +2556,110 @@ def updates_cmd(app: App, scope_flag: str | None, team: bool) -> None:
     app.emit({**base, "updates": entries}, "\n".join([head, *lines]))
 
 
+def inbox_entry(rec: records.Record, cfg: Config) -> dict[str, Any]:
+    """One open direct task from a teammate, as ``kb inbox --json`` prints it."""
+    return {
+        "id": rec.id,
+        "from": rec.peer,
+        "key": rec.external_id,
+        "scope": rec.scope,
+        "title": rec.title,
+        "summary": rec.summary,
+        "created": calendar.local_date(rec.created_at, cfg).isoformat() if rec.created_at else None,
+    }
+
+
+@main.command(
+    "inbox",
+    help="Open direct tasks teammates sent you (docs/adr/0017), oldest first: kb show <id> has "
+    'the text; do it and kb done <id> "what was done", or decline it with kb archive <id> '
+    '--reason "why"; the sender reads either. Exit 0 always.',
+)
+@scope_option
+@json_option
+@pass_app
+def inbox_cmd(app: App, scope_flag: str | None) -> None:
+    """Exit 0 always, as the session hooks call it: an error is one stderr line, or
+    ``{"error", "inbox": []}`` under --json."""
+    cfg = app.cfg
+    scopes, label = view_scopes(cfg, scope_flag)
+    today = calendar.today(cfg)
+    try:
+        found = app.read(lambda tx: team.inbox(tx, scopes))
+    except (click.ClickException, *DB_ERRORS, OSError, ValueError) as exc:
+        message = exc.message if isinstance(exc, click.ClickException) else db.first_line(exc)
+        if app.as_json:
+            click.echo(json.dumps({"error": message, "inbox": []}))
+        else:
+            click.echo(f"kb inbox: {message}", err=True)
+        return
+    entries = [inbox_entry(rec, cfg) for rec in found]
+    lines = [f"[{e['id']}] from {e['from']}: {e['title']}  · {e['created']}" for e in entries] or [
+        "no direct tasks from teammates"
+    ]
+    app.emit(
+        {"date": today.isoformat(), "scope": label, "inbox": entries},
+        "\n".join([f"kb inbox {today} ({label})", *lines]),
+    )
+
+
+@main.command(
+    "sent",
+    help="Direct tasks you sent (docs/adr/0017) and where each stands in its addressee's kb: "
+    "not delivered and why, with them, done, declined. --all: the closed ones too.",
+)
+@click.option("--all", "every", is_flag=True, help="The closed ones too.")
+@scope_option
+@json_option
+@pass_app
+def sent_cmd(app: App, every: bool, scope_flag: str | None) -> None:
+    cfg = app.cfg
+    if cfg.server.local:
+        raise click.ClickException("local mode has no team server: no direct tasks")
+    scopes, label = view_scopes(cfg, scope_flag)
+    today = calendar.today(cfg)
+    me = cfg.server.user
+
+    def mine(tx: Tx) -> tuple[list[records.Record], dict[int, str | None], list[str]]:
+        found = team.sent_records(tx, scopes, every=every)
+        closed = [rec.id for rec in found if not team.is_open(rec)]
+        return (
+            found,
+            team.closing_notes(tx, closed),
+            [db.handle_of(d) for d in db.team_databases(tx)],
+        )
+
+    with cli_errors():
+        found, notes, handles = app.read(mine)
+        waiting: dict[str, list[int]] = {}
+        for rec in found:
+            if team.is_open(rec):
+                waiting.setdefault(rec.peer or "", []).append(rec.id)
+        peers = team.read_team(app.connect, set(waiting) & set(handles), me, waiting)
+
+    def day(at: dt.datetime) -> str:
+        return calendar.local_date(at, cfg).isoformat()
+
+    entries = [
+        {
+            "id": rec.id,
+            "to": rec.peer,
+            "title": rec.title,
+            "created": day(rec.created_at) if rec.created_at else None,
+            "open": team.is_open(rec),
+            "state": team.state(rec, peers.get(rec.peer or ""), day, notes.get(rec.id)),
+        }
+        for rec in found
+    ]
+    lines = [f"[{e['id']}] to {e['to']}: {e['title']}  · {e['state']}" for e in entries] or [
+        "no direct tasks sent" + ("" if every else " that are open")
+    ]
+    app.emit(
+        {"date": today.isoformat(), "scope": label, "sent": entries},
+        "\n".join([f"kb sent {today} ({label})", *lines]),
+    )
+
+
 @main.command(help="Spell out how a task's level is computed today.")
 @click.argument("ref")
 @scope_option
@@ -2714,6 +2892,11 @@ def promote(app: App, ref: str, key: str, scope_flag: str | None) -> None:
     def work(tx: Tx) -> records.Record:
         rec = records.resolve(tx, ref, scopes)
         records.read_only(rec, "change")
+        if rec.peer is not None:
+            raise records.RecordError(
+                f"[{rec.id}] is a direct task ({team.peer_note(rec)}): it stays tied to the "
+                "other developer's record; a ticket goes on a task of your own"
+            )
         if rec.kind != "task":
             raise records.RecordError(
                 f"[{rec.id}] is a {rec.kind}; promote is for tasks, notes/howtos link with kb link"
@@ -3441,6 +3624,53 @@ def _git_result(
         "changes": [c.to_json() for c in shown],
     }
     return [result.line(head), *(c.line() for c in shown)], data
+
+
+@sync.command(
+    "team",
+    help="Direct tasks (docs/adr/0017): copy the tasks teammates sent you into your kb, loud, "
+    "refresh and withdraw them as their senders edit and close theirs, and close the tasks you "
+    "sent once their copy is done (or make them loud once it is declined); reads every other "
+    "kb of the team, writes only yours; exit 0 on any failure.",
+)
+@json_option
+@pass_app
+def sync_team_cmd(app: App) -> None:
+    """Exit 0 always, as the session hooks run it in every project: a failure is one stderr
+    line, or ``{"error"}`` under --json. Local mode has no team: silent. The count line is
+    printed when there is something to say, with a line per change."""
+    cfg = app.cfg
+    if cfg.server.local:
+        if app.as_json:
+            click.echo(json.dumps({"error": "local mode has no team server"}))
+        return
+    me = cfg.server.user
+    today = calendar.today(cfg)
+    at = calendar.now(cfg)
+    try:
+        with app.connect() as conn, db.transaction(conn, read_only=True) as tx:
+            handles = [db.handle_of(d) for d in db.team_databases(tx)]
+            sent = team.open_sent_by_peer(tx)
+        peers = team.read_team(app.connect, handles, me, sent)
+        result = app.write(
+            lambda tx: team.upsert(
+                tx,
+                peers,
+                known_scopes=[*cfg.scopes, "global"],
+                today=today,
+                at=at,
+                session=app.session,
+            )
+        )
+    except (click.ClickException, *DB_ERRORS, OSError, ValueError) as exc:
+        message = exc.message if isinstance(exc, click.ClickException) else db.first_line(exc)
+        if app.as_json:
+            click.echo(json.dumps({"error": message}))
+        else:
+            click.echo(f"kb sync team: {message}", err=True)
+        return
+    said = result.open or result.sent_open or result.changes or result.unreadable
+    app.emit(result.to_json(), "\n".join(result.lines("team")) if said else "")
 
 
 # --- index ------------------------------------------------------------------------------

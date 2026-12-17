@@ -15,6 +15,7 @@ import {
 } from '../hooks/journal'
 import { parseNode } from '../hooks/node'
 import { noticesLabel, parseNotices, parseToday, plusDays, projectTasks } from '../hooks/today'
+import { incomingToast, parseInbox, syncToasts } from '../hooks/team'
 import { parseUpdates, updateToast } from '../hooks/updates'
 import type { KbNotice } from '../types'
 
@@ -102,6 +103,8 @@ function engine(
   // the open updates `kb --json updates` prints (the rows as kb writes them), and the toasts shown;
   // with an error, the sync fails and the list is kb's error answer
   updates: { open?: Record<string, unknown>[]; toasts?: string[]; error?: string } = {},
+  // what `kb --json sync team` answers, and the open direct tasks `kb --json inbox` prints
+  team: { sync?: Record<string, unknown>; inbox?: Record<string, unknown>[] } = {},
 ): MockClock {
   mock.env(on, { TMPDIR: '/t' })
   mock.store(on)
@@ -160,6 +163,13 @@ function engine(
         ? { error: updates.error, updates: [] }
         : { date: '2026-10-07', scope: 'proj', updates: updates.open ?? [] },
     )
+    const joined = e.argv.join(' ')
+    if (joined === 'kb --json sync team') {
+      return ran(0, JSON.stringify(team.sync ?? { read: 2, done: [], declined: [], withdrawn: [], changes: [] }), '')
+    }
+    if (joined === 'kb --json inbox') {
+      return ran(0, JSON.stringify({ date: '2026-10-07', scope: 'proj', inbox: team.inbox ?? [] }), '')
+    }
     const stdout =
       e.argv[0] === 'git'
         ? 'beef123 [FIX] quiet commit\n'
@@ -600,6 +610,75 @@ test('every 30 minutes: fetch and sync, then a toast for each open update not to
     'kb: update [412] Move the dev database to PostgreSQL 18: ask Claude to update',
     'kb: update [413] Re-run the project setup: ask Claude to update',
   ])
+})
+
+const INCOMING = { id: 2701, from: 'ivan', key: 'ivan:312', scope: 'proj', title: 'Unpin [517]', summary: null, created: '2026-10-07' }
+
+describe('direct tasks', () => {
+  test('parsers', async () => {
+    expect(parseInbox(JSON.stringify({ date: '2026-10-07', scope: 'proj', inbox: [INCOMING, { title: 'no id' }] }))).toEqual([
+      { id: 2701, from: 'ivan', title: 'Unpin [517]' },
+    ])
+    expect(parseInbox(JSON.stringify({ error: 'kb server unreachable', inbox: [] }))).toBe(null)
+    expect(parseInbox('not json')).toBe(null)
+    expect(incomingToast({ id: 2701, from: 'ivan', title: 'Unpin [517]' })).toBe(
+      'kb: task [2701] from ivan: Unpin [517]: ask Claude to do it',
+    )
+    const sync = {
+      done: [300],
+      declined: [301],
+      withdrawn: [2704],
+      changes: [
+        { id: 300, key: 'ivan:2701', kind: 'closed', changes: ['done by ivan: unpinned'] },
+        { id: 301, key: 'ivan:2702', kind: 'updated', changes: ['declined by ivan: the rule holds'] },
+        { id: 2703, key: 'ivan:313', kind: 'new', changes: ['from ivan'] },
+        { id: 2704, key: 'ivan:314', kind: 'archived', changes: ['withdrawn by ivan'] },
+      ],
+    }
+    expect(syncToasts(JSON.stringify(sync))).toEqual([
+      'kb: sent [300] done by ivan: unpinned',
+      'kb: sent [301] declined by ivan: the rule holds',
+      'kb: task [2704] withdrawn by ivan',
+    ])
+    expect(syncToasts(JSON.stringify({ error: 'local mode has no team server' }))).toBe(null)
+  })
+})
+
+test('every 30 minutes: the team sync, a toast per answered sent task and per new incoming one, once', async ($, on) => {
+  const runs: string[][] = []
+  const toasts: string[] = []
+  const inbox: Record<string, unknown>[] = []
+  const team: { sync?: Record<string, unknown>; inbox?: Record<string, unknown>[] } = { inbox }
+  const clock = engine(on, runs, [], { list: [], calls: [] }, [], [], undefined, { toasts }, team)
+  await $.session.start({ cwd: ROOT, surface: 'desktop', isInteractive: true })
+  // the session start leaves the team to the project's own hook
+  expect(runs.some(argv => argv.includes('team'))).toBe(false)
+
+  await clock.advance(HALF_HOUR)
+  const updatesAt = runs.findIndex(argv => argv.join(' ') === 'kb --json updates')
+  const syncAt = runs.findIndex(argv => argv.join(' ') === 'kb --json sync team')
+  const inboxAt = runs.findIndex(argv => argv.join(' ') === 'kb --json inbox')
+  expect(syncAt).toBeGreaterThan(updatesAt)
+  expect(inboxAt).toBeGreaterThan(syncAt)
+  expect(toasts).toEqual([])
+
+  // a task from ivan arrived, and ivan answered one of mine: a toast each
+  inbox.push(INCOMING)
+  team.sync = {
+    done: [300],
+    declined: [],
+    withdrawn: [],
+    changes: [{ id: 300, key: 'ivan:2701', kind: 'closed', changes: ['done by ivan: unpinned'] }],
+  }
+  runs.length = 0
+  await clock.advance(HALF_HOUR)
+  expect(toasts).toEqual(['kb: sent [300] done by ivan: unpinned', 'kb: task [2701] from ivan: Unpin [517]: ask Claude to do it'])
+  expect(runs).toContainEqual(['kb', '--json', 'next', '--all'])
+
+  // the next run: the task is still open but toasted already, and nothing new was answered
+  team.sync = { done: [], declined: [], withdrawn: [], changes: [] }
+  await clock.advance(HALF_HOUR)
+  expect(toasts.length).toBe(2)
 })
 
 test('an update check that fails toasts nothing', async ($, on) => {

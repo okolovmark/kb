@@ -1,8 +1,8 @@
 # The model
 
 Records and their properties, the five kinds of schedule and the urgency each produces, events,
-relationships, decision records, glossary terms, update tasks, sessions, the team's kbs, the
-tables, and the commands that work on them. Back to the [README](../README.md).
+relationships, decision records, glossary terms, update tasks, direct tasks, sessions, the team's
+kbs, the tables, and the commands that work on them. Back to the [README](../README.md).
 
 Records are addressed by id, slug or key (`external_id`: a ticket's `SHOP-1204`, a decision
 record's `SHOP-ADR-42`, a glossary term's `shop:term:Quotation`); a key several records in the
@@ -20,14 +20,16 @@ title for every kind but Task), `kind`, `scope` (`global`, `personal` or a `[sco
 (120 chars), `summary` (optional one line; `index` prints it in place of the title, `show` under
 it), `body` (markdown), `created_at`, `updated_at`, `pinned` (default true for Feedback),
 `pin_level` (`critical` | `normal` on a pinned record, absent otherwise; a record pinned before the
-levels has none and counts as normal), `tags`, `source` (`manual` | `odoo` | `git`), `external_id`,
+levels has none and counts as normal), `tags`, `source` (`manual` | `odoo` | `git` | `team`),
+`external_id`,
 `journal_ref`, `archived_at`, `done_at`, and on synced tasks `stage`, `synced_at`, `origin`
 (`odoo-sync` on records the sync created) and, where the Odoo has them, `brief` (the task as
 Markdown), `estimate` (hours), `open_questions` and `odoo_tags` (the tags the sync gave the record,
 the only ones it takes away again): [configuration.md](configuration.md#odoo-sources). A decision
 record has properties of its own: [Decision records](#decision-records); a glossary term comes
 from its repository only: [Glossary terms](#glossary-terms); an update task carries `git_commit`
-and `pull_only`: [Update tasks](#update-tasks).
+and `pull_only`: [Update tasks](#update-tasks); a direct task carries `peer`, the other developer:
+[Direct tasks](#direct-tasks).
 
 `kb add TITLE` creates one, a task unless `--kind` says otherwise (any kind but `term`, which
 `kb sync git` writes, and `session`, which `kb session open` does), with the scope from `--scope`,
@@ -414,6 +416,73 @@ kb; on an error of your own kb, `{"error": "...", "team": []}`. Local mode has n
 
 The kb plugin runs `kb sync git --fetch` and then `kb updates --json` every 30 minutes of a
 session and shows a toast for each open update it has not shown in that session.
+
+## Direct tasks
+
+A direct task is a task one developer writes in their own kb for one other developer of the team,
+its addressee, whose kb takes a copy of its own; only the two of them read either. Reasoning:
+[adr/0017](adr/0017-a-task-for-one-teammate-is-a-direct-task-read-by-its-addressee.md).
+
+- **Sending**: `kb add TITLE --to HANDLE` with the usual `--body`, `--body-file`, `--summary`,
+  `--tag`, `--scope` and `--link`. The record is a task, origin `sent`, the addressee in `peer`,
+  `sched` age with `escalation` `{"whisper": 0, "normal": 0, "loud": 10}` and `days = any`: on the
+  standup from its first day, loud after ten working days. The duplicate check leaves out direct
+  tasks to other developers: the same text to two of them is two tasks. Refused: yourself, a handle not on the team (or whose
+  role cannot log in), another `--kind`, a schedule flag (`--due`, `--plan`, `--window`, `--once`,
+  `--repeat`, `--anchor`, `--days`, `--escalation`), `--source`, `--external-id`, local mode.
+- **The copy**: `kb sync team` makes one for each open task sent to me: origin `team-sync`, source
+  `team`, `external_id` `<sender>:<id>` (`kb show ivan:312` reads the sender's record), the sender
+  in `peer`, the sender's title, summary, body and tags, in the scope of the sender's scope's name
+  if I have one, else `global`. Loud from its first day: `escalation`
+  `{"whisper": 0, "normal": 0, "loud": 0}`, `days = any`.
+- **Private to the two of them**: a record with a peer is private whatever its scope (the trigger
+  `records_private_peer`); the team's policies show a private record, its events and its links to
+  the developer its `peer` names, and to nobody else. No direct task is a search hit, its peer's
+  search included. `kb merge` merges two records only when they have the same peer, and
+  `kb promote` refuses a direct task on either side.
+- **The sender's side, as the addressee acts**: the copy done (`kb done ID "comment"`) closes the
+  sender's record, `done by <addressee>: <comment>`; the copy declined (`kb archive ID --reason`)
+  keeps it open, appends `declined by <addressee>: <reason>` to its body once and makes it loud; a
+  snoozed or edited copy changes nothing there. A copy superseded or merged away reads as declined,
+  its note (`superseded by [n]`, `merged into [n]`) as the reason.
+- **The addressee's side, as the sender acts**: an edit of the sender's title, summary or body
+  reaches an open copy, except a field its addressee edited by hand (`kb edit`, `kb append`); tags
+  and scope stay as the copy got them. The sender's record closed (done or archived) withdraws an
+  open copy (`withdrawn by <sender>`); a sender's record the addressee can no longer read leaves
+  the copy as it is. A copy done or archived is never touched again; a retry is a new task. A copy
+  deleted by raw SQL comes back at the next sync.
+
+`kb sync team [--json]` reads every other kb of the team and writes only yours, one sync at a
+time per kb (an advisory lock: a second waits for the first). It prints, when
+there is anything to say, a count line and a line per change:
+
+```
+team: 1 from teammates open, 1 new, 0 updated, 0 withdrawn; sent: 2 open, 1 done, 0 declined
+  new Unpin [517] and archive [495]: from ivan
+  [298] ivan:2701: done by ivan: unpinned 517, archived 495
+```
+
+A kb that cannot be read is named after `unreadable:`; one older than direct tasks holds none and
+is skipped without a word. Exit 0 always, an error one line on stderr (`{"error"}` under
+`--json`); local mode is silent.
+
+`kb inbox [--scope S] [--json]` lists the open copies of the view, oldest first
+(`[2701] from ivan: Unpin [517]  · 2026-12-17`, or `no direct tasks from teammates`); `--json`
+prints `{date, scope, inbox: [{id, from, key, scope, title, summary, created}]}`. Exit 0 always,
+as a session hook calls it: an error is one stderr line, or `{"error", "inbox": []}`.
+
+`kb sent [--all] [--scope S] [--json]` lists the open tasks you sent (`--all`: the closed ones too)
+and where each stands, read from its addressee's kb: `not delivered yet: <handle> has not synced
+since (last kb session: <date>)`, `not delivered: <why>` (not on the team, their kb cannot be read
+or predates direct tasks), `with <handle> since <date> as [<handle>:<id>]`,
+`done by <handle>: kb sync team closes it here`, `declined by <handle>: <reason>`; a closed one by
+what it was closed with. `--json`: `{date, scope, sent: [{id, to, title, created, open, state}]}`.
+
+`kb today` marks a direct task after its title, `(from ivan)` or `(to petra)` (`peer` under
+`--json`), and `kb show` adds a line `direct task: from ivan`. The kb plugin runs `kb sync team`
+after the update check every 30 minutes and shows a toast for each sent task a teammate answered
+and each copy its sender withdrew in that run, and each open copy it has not shown in that
+session.
 
 ## Scopes and the view
 
