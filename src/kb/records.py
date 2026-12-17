@@ -18,9 +18,11 @@ from kb.db import COUNTER_NAME, SEARCH_FIELDS, Tx, next_id
 KINDS = ("task", "note", "howto", "feedback", "reference", "decision", "adr", "term", "session")
 SCHEDULES = ("hard", "soft", "window", "age", "once")
 DAYS = ("work", "off", "any")
-# where a record's truth lives: kb itself, an Odoo, or a git repository (decision records,
-# glossary terms)
-SOURCES = ("manual", "odoo", "git")
+# where a record's truth lives: kb itself, an Odoo, a git repository (decision records,
+# glossary terms), or another developer's kb (a direct task's copy, docs/adr/0017)
+SOURCES = ("manual", "odoo", "git", "team")
+# what kb add --source offers: a direct task's copy is made by kb sync team alone
+ADD_SOURCES = ("manual", "odoo", "git")
 # where a synced copy is changed, by (kind, source): kb's own commands refuse to write it
 READ_ONLY = {
     ("adr", "odoo"): "Odoo",
@@ -131,9 +133,12 @@ class Record:
     # whether pulling it is the whole update (the sync closes the task once HEAD holds it)
     git_commit: str | None = None
     pull_only: bool | None = None
-    # hidden from the team: the scope personal or one made private (docs/adr/0014); the
-    # database writes it from the scope
+    # hidden from the team: the scope personal or one made private (docs/adr/0014), or a direct
+    # task (docs/adr/0017); the database writes it from the scope and the peer
     private: bool = False
+    # a direct task (docs/adr/0017): the other developer, the addressee on the sender's record
+    # and the sender on the addressee's copy
+    peer: str | None = None
 
     @classmethod
     def from_row(cls, row: dict[str, Any]) -> Record:
@@ -270,7 +275,15 @@ def read_only(rec: Record, what: str) -> None:
 def check_mergeable(dup: Record, keep: Record) -> None:
     """A private record (personal, or of a private scope) merges into a private one only, and a
     shared one into a shared one: a merge moves the events (old titles and bodies among them)
-    and the links, and the team reads a shared record's (docs/adr/0013, 0014)."""
+    and the links, and the team reads a shared record's (docs/adr/0013, 0014). A direct task
+    merges only with one of the same peer, who reads both histories (docs/adr/0017)."""
+    if dup.peer != keep.peer:
+        raise RecordError(
+            f"[{dup.id}] and [{keep.id}] are read by different developers (peer "
+            f"{dup.peer or 'none'} and {keep.peer or 'none'}): a merge would show one's history "
+            f"to someone who may not read it; kb append {keep.id} what matters, then "
+            f"kb archive {dup.id}"
+        )
     if dup.private != keep.private:
         raise RecordError(
             f"[{dup.id}] is in scope {dup.scope} and [{keep.id}] in {keep.scope}: a private "

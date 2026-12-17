@@ -173,7 +173,9 @@ dump.
 A release that changes the schema makes `kb status` exit 1 with `schema: missing or older than
 this kb, run kb-setup` until `kb-setup` runs; a teammate's kb that has not been upgraded yet is
 still readable, though `kb updates --team` names one without the columns of update tasks
-(schema 3) unreadable.
+(schema 3) unreadable, and a direct task sent to one without `peer` (schema 4) waits, named not
+delivered in `kb sent`. Upgrade kb on every machine you run `kb-setup` from: `kb-setup` refuses a
+database whose schema is newer than its own kb's.
 
 ## Footprint
 

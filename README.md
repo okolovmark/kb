@@ -45,6 +45,9 @@ their own, and the database lets nobody else write it.
   something after the pull carries a note in `.kb/updates/`; each developer's kb makes it a loud
   task, the assistant offers to do it, and the developer's own pull closes it. `kb updates --team`
   shows who has not updated yet.
+- **A task for one teammate, from kb to kb.** `kb add ... --to ivan` writes it in your kb; ivan's
+  kb takes a loud copy at its next `kb sync team`, his assistant offers it, and when he closes or
+  declines it your record follows. Only the two of you read it; `kb sent` shows where each stands.
 - **Sessions are records too.** What you did, what it touched and what it opened form one subgraph.
 - **Context by area.** Records carry area tags from a vocabulary the project keeps in its own repo;
   `kb context <task>` lists what is known about those areas, and the rules for the kind of work
@@ -139,7 +142,8 @@ the summary an assistant reads at session start, `context` lists what is known a
 areas, `consolidate` proposes merges, condensing and archiving of knowledge records (and writes
 nothing), `tags` shows the vocabulary, `session` manages the session record, `sync odoo` and
 `sync git` pull tickets, decision records, a project's glossary and its update notes in,
-`updates` lists the open update tasks (`--team`: everyone's), `backup` and `restore`
+`updates` lists the open update tasks (`--team`: everyone's), `sync team`, `inbox` and `sent`
+carry direct tasks between teammates' kbs, `backup` and `restore`
 handle the dumps, `query` takes SQL, `passwd` changes your password on a team server, and
 `admin` adds and removes the team's developers and resets their passwords.
 
@@ -169,6 +173,11 @@ with the change it describes: loud from its first day, in every developer's own 
 by the sync once the checkout's `HEAD` holds the commit that added the note (or by `kb done` when
 the note says there are steps after the pull). `kb updates` lists yours, `kb updates --team`
 everyone's.
+
+A **direct task** is a task for one other developer of the team: `kb add ... --to HANDLE` writes
+it in your kb, theirs keeps a loud copy (`kb sync team`), and your record closes when they do
+theirs, or turns loud with their reason when they decline it. Only the two of you read either.
+`kb inbox` lists the ones sent to you, `kb sent` the ones you sent.
 
 A **scope** is `global`, `personal`, or the name of a project directory you configured. What you see
 depends on where you stand: inside a project you see that project plus `global`, and `--scope

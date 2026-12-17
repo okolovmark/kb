@@ -4,7 +4,8 @@ One database per developer, ``kb_<handle>``, owned by the role ``kb_<handle>`` (
 The owner owns every table, so row-level security never applies to them; every other developer
 reads through the group role ``kb_team``: SELECT only, and the policies below hide every private
 record from it (the scope ``personal`` and the scopes the owner made private, docs/adr/0014) in
-every table derived from a record.
+every table derived from a record. A direct task (docs/adr/0017) is private too, and its one
+named reader, the developer its ``peer`` names, reads it and its events all the same.
 """
 
 import datetime as dt
@@ -26,7 +27,7 @@ from kb.config import HANDLE_RE, Config, Server
 COUNTER_NAME = "record"
 # ids 1..264 were reserved for the migrated state.md items; the first next_id() returns 265
 COUNTER_START = 264
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # the scope that is always private; a project scope is private when private_scopes names it
 PERSONAL = "personal"
 # the group every developer's role is in: read-only access to every other kb_* database
@@ -258,9 +259,12 @@ TABLES = (
         -- branch, and whether pulling that commit is the whole update
         git_commit text,
         pull_only boolean,
-        -- hidden from the team: written by the trigger records_private from the scope, never
-        -- by hand (docs/adr/0014)
-        private boolean NOT NULL DEFAULT false
+        -- hidden from the team: written by the trigger records_private from the scope and the
+        -- peer, never by hand (docs/adr/0014, 0017)
+        private boolean NOT NULL DEFAULT false,
+        -- a direct task (docs/adr/0017): the other developer's handle, the addressee on the
+        -- sender's record, the sender on the addressee's copy; the one reader of a private row
+        peer text
     )""",
     "CREATE INDEX IF NOT EXISTS records_kind ON records (kind)",
     "CREATE INDEX IF NOT EXISTS records_scope ON records (scope)",
@@ -268,7 +272,7 @@ TABLES = (
     # what the search filters its candidates on, the team's policy column among them, read from
     # the index alone (docs/adr/0013)
     """CREATE INDEX IF NOT EXISTS records_view ON records (id)
-        INCLUDE (scope, kind, archived_at, done_at, source, private)""",
+        INCLUDE (scope, kind, archived_at, done_at, source, private, peer)""",
     """CREATE TABLE IF NOT EXISTS events (
         id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         record_id integer NOT NULL REFERENCES records (id) ON DELETE CASCADE ON UPDATE CASCADE,
@@ -331,7 +335,8 @@ TABLES = (
 # A version-1 database to version 2, run before TABLES (whose records_view then comes back with
 # the policy's column): the private column, the index's `personal` renamed. records_private
 # writes the column afterwards (rederive_private). Version 3: an update task's commit and
-# pull_only (docs/adr/0016). Each step is safe to run twice.
+# pull_only (docs/adr/0016). Version 4: a direct task's peer (docs/adr/0017). Each step is safe
+# to run twice.
 RENAME_PERSONAL = """DO $u$ BEGIN
     IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public'
                AND table_name = '{table}' AND column_name = 'personal') THEN
@@ -348,6 +353,11 @@ UPGRADES: dict[int, tuple[str, ...]] = {
     3: (
         "ALTER TABLE records ADD COLUMN IF NOT EXISTS git_commit text",
         "ALTER TABLE records ADD COLUMN IF NOT EXISTS pull_only boolean",
+    ),
+    4: (
+        "ALTER TABLE records ADD COLUMN IF NOT EXISTS peer text",
+        # TABLES makes it again with the peer, which the team's policy reads
+        "DROP INDEX IF EXISTS records_view",
     ),
 }
 
@@ -370,6 +380,20 @@ FUNCTIONS = (
     $f$""",
     """CREATE OR REPLACE TRIGGER records_private BEFORE INSERT OR UPDATE OF scope, private
         ON records FOR EACH ROW EXECUTE FUNCTION kb_record_private()""",
+    # and a direct task is private whatever its scope (docs/adr/0017). A trigger of its own, which
+    # fires after records_private (triggers fire by name) and writes the whole flag: a kb older
+    # than direct tasks, whose kb-setup writes records_private and its function again, never
+    # touches it, so the flag of a direct task survives that kb-setup.
+    """CREATE OR REPLACE FUNCTION kb_record_private_peer() RETURNS trigger LANGUAGE plpgsql AS $f$
+    BEGIN
+        NEW.private := NEW.peer IS NOT NULL OR NEW.scope = 'personal'
+            OR EXISTS (SELECT 1 FROM private_scopes p WHERE p.scope = NEW.scope);
+        RETURN NEW;
+    END
+    $f$""",
+    """CREATE OR REPLACE TRIGGER records_private_peer
+        BEFORE INSERT OR UPDATE OF scope, private, peer ON records
+        FOR EACH ROW EXECUTE FUNCTION kb_record_private_peer()""",
     # and a change of private_scopes, a raw one included, writes the flag of that scope's
     # records in the same statement (`SET scope = scope` names the column records_private and
     # the index watch; the value stays)
@@ -414,28 +438,35 @@ FUNCTIONS = (
     # `scope` stays in the column list: a column trigger never sees what a BEFORE trigger wrote
     # (records_private's flag), only the columns the UPDATE names; WHEN sees the final row
     """CREATE OR REPLACE TRIGGER records_index_update
-        AFTER UPDATE OF id, scope, private, title, summary, body, brief ON records FOR EACH ROW
+        AFTER UPDATE OF id, scope, private, peer, title, summary, body, brief ON records
+        FOR EACH ROW
         WHEN (OLD.id IS DISTINCT FROM NEW.id OR OLD.private IS DISTINCT FROM NEW.private
               OR OLD.title IS DISTINCT FROM NEW.title OR OLD.summary IS DISTINCT FROM NEW.summary
               OR OLD.body IS DISTINCT FROM NEW.body OR OLD.brief IS DISTINCT FROM NEW.brief)
         EXECUTE FUNCTION kb_index_record()""",
 )
 
-# what kb_team reads: a row whose record is private is never one of them (docs/adr/0013, 0014).
-# An event or a link looks its records up (they are read a record at a time); the search index
-# carries the record's flag, kept by the trigger that writes it.
-VISIBLE = "EXISTS (SELECT 1 FROM records r WHERE r.id = {col} AND NOT r.private)"
+# what kb_team reads: a row whose record is private is never one of them (docs/adr/0013, 0014),
+# unless the record is a direct task whose peer is the reader (docs/adr/0017): its role is
+# kb_<peer>. An event or a link looks its records up (they are read a record at a time); the
+# search index carries the record's flag, kept by the trigger that writes it, and never shows a
+# private record, a direct task included: the peer reads it by id, never finds it by search.
+# ('kb_' is PREFIX, a developer's role kb_<handle>)
+VISIBLE = (
+    "EXISTS (SELECT 1 FROM records r WHERE r.id = {col} "
+    "AND (NOT r.private OR 'kb_' || r.peer = current_user))"
+)
 POLICIES = {
-    "records": "NOT private",
+    "records": "NOT private OR 'kb_' || peer = current_user",
     "events": VISIBLE.format(col="events.record_id"),
     "links": f"{VISIBLE.format(col='links.a')} AND {VISIBLE.format(col='links.b')}",
     "postings": "NOT private",
     "field_lengths": "NOT private",
 }
 POLICY_NAME = "team_read"
-# a record whose flag is not what its scope says: none after any write, so a bootstrap and a
-# change of private_scopes write exactly the records of the scopes that changed
-STALE = """private IS DISTINCT FROM (scope = 'personal'
+# a record whose flag is not what its scope and peer say: none after any write, so a bootstrap
+# and a change of private_scopes write exactly the records of the scopes that changed
+STALE = """private IS DISTINCT FROM (scope = 'personal' OR peer IS NOT NULL
     OR EXISTS (SELECT 1 FROM private_scopes p WHERE p.scope = records.scope))"""
 
 
@@ -452,6 +483,12 @@ def bootstrap_schema(conn: psycopg.Connection[Any]) -> list[str]:
         # one bootstrap at a time: two kb-setup runs must not race on CREATE ... IF NOT EXISTS
         tx.exec("SELECT pg_advisory_xact_lock(hashtext('kb_bootstrap'))")
         stored = stored_version(tx)
+        if stored is not None and stored > SCHEMA_VERSION:
+            # an older kb would write its triggers and policies over the newer ones
+            raise DbError(
+                f"this database is at schema {stored}, newer than this kb's {SCHEMA_VERSION}: "
+                "upgrade kb first (nix profile upgrade kb), then run kb-setup"
+            )
         if stored is not None:
             for version in range(stored + 1, SCHEMA_VERSION + 1):
                 for statement in UPGRADES.get(version, ()):
@@ -532,7 +569,8 @@ def schema_present(tx: Tx) -> bool:
 
 def rederive_private(tx: Tx, scope: str | None = None) -> int:
     """Write the private flag of every record (of *scope*, when named) whose flag is not what
-    its scope says; records_private computes it and the index follows. The records written."""
+    its scope and peer say; records_private computes it and the index follows. The records
+    written."""
     # `SET scope = scope` names the column both triggers watch; the value stays
     return tx.exec(
         sql.SQL(
@@ -568,8 +606,11 @@ def set_private(tx: Tx, scope: str, private: bool) -> tuple[bool, int]:
     if not changed:
         # nothing to change; a flag that disagrees with the scope all the same is set right
         return False, rederive_private(tx, scope)
-    # private_scopes_changed has written the flag of every record of the scope
-    return True, tx.value("SELECT count(*) FROM records WHERE scope = %(s)s", {"s": scope})
+    # private_scopes_changed has written the flag of every record of the scope; a direct task
+    # stays private either way (docs/adr/0017)
+    return True, tx.value(
+        "SELECT count(*) FROM records WHERE scope = %(s)s AND peer IS NULL", {"s": scope}
+    )
 
 
 def next_id(tx: Tx) -> int:
