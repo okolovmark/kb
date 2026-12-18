@@ -133,8 +133,8 @@ kb restore ~/kb-backups/kb_ivan-2026-12-11.dump
 created 0700: personal records are in it. `kb restore` first dumps the database as it is to
 `pre-restore-<date>.dump` (the path goes to stderr), then loads the file in place of its tables in
 one transaction: a load that fails changes nothing. The team's read access is put back after it,
-whether the load went through or not; while it runs the team reads nothing of your kb. A Neo4j
-dump from before the move is refused with the command that reads it (`kb migrate neo4j`).
+whether the load went through or not; while it runs the team reads nothing of your kb. A file
+that is not a pg_dump custom-format dump is refused before anything is touched.
 
 ### Moving between a team server and your own machine
 

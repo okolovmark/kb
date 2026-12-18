@@ -4,7 +4,7 @@ Building, testing and changing kb, and where the code lives. Back to the [README
 
 ```sh
 nix develop                           # Python 3.14 venv: kb editable from src/, pytest, ruff, uv; PostgreSQL 18 and openssl on PATH; KB_PG_BIN set
-pytest                                # 493 tests; one throwaway PostgreSQL per run on a unix socket in a temp dir, ~60 s
+pytest                                # 482 tests; one throwaway PostgreSQL per run on a unix socket in a temp dir, ~60 s
 ruff check . && ruff format --check .
 claude plugin test claude-plugin      # the Claude Code plugin; claude plugin validate claude-plugin checks its manifest and hooks
 uv lock                               # after editing dependencies; uv.lock is what the flake builds (UV_NO_SYNC=1 in the shell)
@@ -64,12 +64,11 @@ src/kb/            cli.py (click group, every command), setup.py (kb-setup), con
                    team.py (direct tasks: kb add --to, kb sync team, kb inbox, kb sent), adr.py
                    (decision records: keys, the upsert both syncs share), adr_check.py
                    (whether a scope's copy of them can be read), glossary.py
-                   (CONTEXT.md read per term), changes.py (a sync's change lines),
-                   migrate_neo4j.py (the one-time copy of a Neo4j store)
+                   (CONTEXT.md read per term), changes.py (a sync's change lines)
 tests/             pytest; conftest starts the throwaway PostgreSQL and adds the developers
 server/            the team server: a system-manager flake (module.nix: the units that run
                    kb-server and PostgreSQL), server.toml.example; nix build ./server#systemConfigs.default
-docs/              install.md, configuration.md, model.md, server.md, migration.md, adr/ (decision records)
+docs/              install.md, configuration.md, model.md, server.md, adr/ (decision records)
 claude-plugin/     the Claude Code plugin: hooks/ (standup pane with notices, session journal,
                    a toast per new update task and per direct task every 30 minutes),
                    skills/kb-consolidate (review and apply kb consolidate with the user)

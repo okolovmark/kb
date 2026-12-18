@@ -6,8 +6,6 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "psycopg[binary]",
-    # read once by kb migrate neo4j, the move from the local Neo4j store (docs/migration.md)
-    "neo4j",
     "click",
     "python-dateutil",
     # unused in phase 0, locked now so phase 1 does not re-lock

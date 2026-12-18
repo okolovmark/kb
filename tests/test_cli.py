@@ -202,11 +202,10 @@ def test_backup_and_restore_round_trip(kb_env, monkeypatch) -> None:
 
 
 def test_restore_refuses_what_is_not_a_kb_backup(kb_env) -> None:
-    neo4j_dump = kb_env.home / "kb-2026-09-01.dump"
-    neo4j_dump.write_bytes(b"DZV1\x00neo4j")
-    result = kb("restore", str(neo4j_dump), code=1)
+    other = kb_env.home / "kb-2026-09-01.dump"
+    other.write_bytes(b"DZV1\x00neo4j")
+    result = kb("restore", str(other), code=1)
     assert "is not a kb backup" in result.output
-    assert "kb migrate neo4j" in result.output
 
 
 @pytest.mark.usefixtures("kb_env")
@@ -238,7 +237,6 @@ def test_help_of_every_command() -> None:
         ["admin", "add-user", "--help"],
         ["admin", "remove-user", "--help"],
         ["admin", "users", "--help"],
-        ["migrate", "neo4j", "--help"],
     ):
         result = runner.invoke(main, args)
         assert result.exit_code == 0, (args, result.output)

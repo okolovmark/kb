@@ -19,7 +19,6 @@ def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
     assert cfg.server.sslmode == "verify-full"
     assert cfg.server.sslrootcert == tmp_path / ".config" / "kb" / "server.crt"
     assert cfg.server.connect_timeout == 5
-    assert cfg.legacy_neo4j == {}
     assert cfg.scopes == {}
     assert list(cfg.sources.odoo) == ["default"]
     odoo = cfg.sources.odoo["default"]
@@ -57,7 +56,6 @@ def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
 def test_render_default_parses_and_equals_defaults(tmp_path: Path) -> None:
     data = tomllib.loads(render_default())
     assert data["server"]["port"] == 5432
-    assert "neo4j" not in data
     assert data["scopes"] == {}
     file = tmp_path / "config.toml"
     file.write_text(render_default())
@@ -287,19 +285,6 @@ def test_kb_config_env_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     file.write_text("[server]\nport = 1\n")
     monkeypatch.setenv("KB_CONFIG", str(file))
     assert load(home=tmp_path).server.port == 1
-
-
-def test_an_old_neo4j_table_is_kept_aside_for_the_migration(tmp_path: Path) -> None:
-    """A config from before the move still loads: its [neo4j] table is what kb migrate neo4j
-    reads the bolt port from, and kb config show leaves it out."""
-    file = tmp_path / "config.toml"
-    file.write_text('[neo4j]\nbolt_port = 17687\nheap_max = "512m"\n')
-    cfg = load(path=file, home=tmp_path)
-    assert cfg.legacy_neo4j == {"bolt_port": 17687, "heap_max": "512m"}
-    assert "neo4j" not in tomllib.loads(dump_toml(cfg))
-    file.write_text("neo4j = 3\n")
-    with pytest.raises(ConfigError, match="neo4j: expected table, got int"):
-        load(path=file, home=tmp_path)
 
 
 @pytest.mark.parametrize(

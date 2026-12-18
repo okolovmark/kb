@@ -31,7 +31,6 @@ from kb import (
     db,
     glossary,
     local,
-    migrate_neo4j,
     records,
     scopes,
     similar,
@@ -235,7 +234,6 @@ def cli_errors() -> Iterator[None]:
         OSError,
         backup_mod.BackupError,
         admin.AdminError,
-        migrate_neo4j.MigrationError,
     ) as exc:
         message = db.first_line(exc) if isinstance(exc, psycopg.Error) else str(exc)
         raise click.ClickException(message) from exc
@@ -4075,93 +4073,6 @@ def consolidate_cmd(app: App, scope_flag: str | None) -> None:
             lines.append(f"    {prop.reason}")
             lines += [f"    {c}" for c in prop.commands]
     app.emit({"scope": label, "proposals": [p.to_json() for p in proposals]}, "\n".join(lines))
-
-
-# --- migrate ----------------------------------------------------------------------------
-
-
-@main.group(help="The one-time move from the local Neo4j store into your database.")
-def migrate_group() -> None:
-    """Group for the migrate subcommands."""
-    pass
-
-
-main.add_command(migrate_group, "migrate")
-
-
-@migrate_group.command(
-    "neo4j",
-    help="Copy every record, event, link and meta of your local Neo4j kb into your database on "
-    "the server, and check the counts per kind and link type before the commit. Neo4j is only "
-    "read; what was read is kept as a JSON export in [backup].dir. Safe to run again: what is "
-    "here already is left alone.",
-)
-@click.option(
-    "--bolt-port",
-    type=int,
-    help="Default: the old config's [neo4j] bolt_port, else 7687.",
-)
-@click.option(
-    "--auth-file",
-    type=click.Path(dir_okay=False, path_type=Path),
-    help="neo4j:<password>; default ~/.config/kb/neo4j-auth (absent: no auth).",
-)
-@click.option(
-    "--from-export",
-    "export_file",
-    type=click.Path(exists=True, dir_okay=False, path_type=Path),
-    help="Read the JSON export of an earlier run instead of Neo4j.",
-)
-@click.option("--dry-run", is_flag=True, help="Read, copy and check, then roll back.")
-@json_option
-@pass_app
-def migrate_neo4j_cmd(
-    app: App,
-    bolt_port: int | None,
-    auth_file: Path | None,
-    export_file: Path | None,
-    dry_run: bool,
-) -> None:
-    cfg = app.cfg
-    with cli_errors():
-        if export_file is not None:
-            store = migrate_neo4j.read_export(export_file)
-            export = None
-        else:
-            port = bolt_port or int(
-                cfg.legacy_neo4j.get("bolt_port", migrate_neo4j.DEFAULT_BOLT_PORT)
-            )
-            auth = migrate_neo4j.read_auth(auth_file or app.home / ".config" / "kb" / "neo4j-auth")
-            store = migrate_neo4j.read_neo4j(port, auth)
-            export = migrate_neo4j.export_target(cfg.backup.dir, dt.date.today())
-            backup_mod.private_mkdir(cfg.backup.dir)
-            migrate_neo4j.write_export(store, export)
-
-        class _Rollback(Exception):  # noqa: N818 - carries the report out of the transaction
-            def __init__(self, report: migrate_neo4j.Report) -> None:
-                super().__init__("dry run")
-                self.report = report
-
-        def work(tx: Tx) -> migrate_neo4j.Report:
-            report = migrate_neo4j.apply(tx, store)
-            if dry_run:
-                raise _Rollback(report)
-            return report
-
-        try:
-            report = app.write(work)
-        except _Rollback as planned:
-            report = planned.report
-        if not dry_run and report.inserted:
-            # thousands of rows at once: fresh statistics and visibility for the search's plans
-            with app.connect() as conn:
-                conn.autocommit = True
-                conn.execute("VACUUM (ANALYZE) records, events, links, postings, field_lengths")
-    report.export = str(export) if export else None
-    lines = report.lines()
-    if dry_run:
-        lines.append("dry run: rolled back, nothing written")
-    app.emit({**report.to_json(), "dry_run": dry_run}, "\n".join(lines))
 
 
 # --- admin ------------------------------------------------------------------------------

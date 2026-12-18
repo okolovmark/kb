@@ -76,9 +76,9 @@ def test_kb_today_env_overrides(cfg, monkeypatch) -> None:
     assert calendar.today(cfg) == dt.date(2026, 1, 2)
 
 
-def test_local_date_and_day_start(cfg) -> None:
+def test_local_date(cfg) -> None:
     at = dt.datetime(2026, 9, 13, 20, 0, tzinfo=dt.UTC)
     assert calendar.local_date(at, cfg) == dt.date(2026, 9, 14)
-    start = calendar.day_start_utc(dt.date(2026, 9, 14), cfg)
-    assert start == dt.datetime(2026, 9, 13, 16, 0, tzinfo=dt.UTC)
-    assert calendar.local_date(start, cfg) == dt.date(2026, 9, 14)
+    assert calendar.local_date(dt.datetime(2026, 9, 13, 16, 0, tzinfo=dt.UTC), cfg) == dt.date(
+        2026, 9, 14
+    )

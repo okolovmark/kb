@@ -68,9 +68,3 @@ def now(cfg: Config | None = None) -> dt.datetime:
 def local_date(at: dt.datetime, cfg: Config) -> dt.date:
     """The kb-timezone date of a UTC instant (events are UTC, schedules are local dates)."""
     return at.astimezone(ZoneInfo(cfg.general.timezone)).date()
-
-
-def day_start_utc(day: dt.date, cfg: Config) -> dt.datetime:
-    """Midnight of *day* in the kb timezone, as a UTC instant (migrated event timestamps)."""
-    local = dt.datetime.combine(day, dt.time(), tzinfo=ZoneInfo(cfg.general.timezone))
-    return local.astimezone(dt.UTC)

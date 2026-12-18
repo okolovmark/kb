@@ -88,9 +88,8 @@ writes the `[server]` table of `~/.config/kb/config.toml`, the password and the 
 connects as you over TLS and puts the schema of your database in place, plus the kb plugin on
 `CLAUDE_CODE_PLUGIN_DIRS` in `~/.claude/settings.json` when Claude Code is installed (a standup
 pane and a session journal; `--no-claude-plugin` skips it). `kb status` exits non-zero whenever
-the server cannot be reached or something needs `kb-setup` again, an upgrade included. Coming from
-the Neo4j kb: `kb migrate neo4j` ([docs/migration.md](docs/migration.md)). The details are in
-[docs/install.md](docs/install.md).
+the server cannot be reached or something needs `kb-setup` again, an upgrade included. The details
+are in [docs/install.md](docs/install.md).
 
 ## Everyday use
 
@@ -242,7 +241,6 @@ your own machine, either way ([docs/install.md](docs/install.md#moving-between-a
   git sources, the glossary file, update notes
 - [docs/install.md](docs/install.md) — what is written where, upgrading, footprint
 - [docs/server.md](docs/server.md) — the team server: setting it up, developers, backups, alerts
-- [docs/migration.md](docs/migration.md) — moving from the local Neo4j store
 - [docs/adr/](docs/adr/) — why the hard-to-reverse choices were made
 - [DEVELOPMENT.md](DEVELOPMENT.md) — building, testing and changing kb
 

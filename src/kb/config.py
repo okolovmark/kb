@@ -219,11 +219,6 @@ class Config:
     index: Index
     backup: Backup
     adr: Adr
-    # the [neo4j] table of a config from before the move to PostgreSQL, as it was written: kb
-    # migrate neo4j reads its bolt_port, nothing else does
-    legacy_neo4j: dict[str, Any] = dataclasses.field(
-        default_factory=dict, metadata={"hidden": True}
-    )
 
 
 def config_path(home: Path) -> Path:
@@ -267,16 +262,13 @@ def load(path: Path | None = None, home: Path | None = None) -> Config:
         for kind in ("odoo", "git"):
             if isinstance(mine, dict) and kind in mine:
                 data["sources"][kind] = mine[kind]
-    old_store = data.pop("neo4j", {})
-    if not isinstance(old_store, dict):
-        raise _type_error("neo4j", "table", old_store)
     legacy = False
     sources = data.get("sources")
     if isinstance(sources, dict) and "odoo" in sources:
         sources["odoo"], legacy = _odoo_sources(sources["odoo"], template, home)
     if isinstance(sources, dict) and isinstance(sources.get("git"), dict):
         sources["git"] = _git_sources(sources["git"], git_template, home)
-    cfg = dataclasses.replace(_build(Config, data, home, ""), legacy_neo4j=old_store)
+    cfg = _build(Config, data, home, "")
     _check_odoo_scopes(cfg, legacy=legacy)
     _check_decision_records(cfg)
     _check_server(cfg.server)
@@ -471,12 +463,7 @@ def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
 
 def _build[T](cls: type[T], data: dict[str, Any], home: Path, prefix: str) -> T:
     hints = typing.get_type_hints(cls)
-    # a field with a default and the hidden mark is no key of the file (Config.legacy_neo4j)
-    names = [
-        f.name
-        for f in dataclasses.fields(cls)  # type: ignore[arg-type]
-        if not f.metadata.get("hidden")
-    ]
+    names = [f.name for f in dataclasses.fields(cls)]  # type: ignore[arg-type]
     unknown = sorted(set(data) - set(names))
     if unknown:
         raise ConfigError(f"unknown key: {prefix}{unknown[0]}")
@@ -526,11 +513,7 @@ def _type_error(key: str, expected: str, value: Any) -> ConfigError:
 def to_plain(obj: Any) -> Any:
     """Config as nested dicts/lists/str (Paths as strings), for TOML and JSON output."""
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
-        return {
-            f.name: to_plain(getattr(obj, f.name))
-            for f in dataclasses.fields(obj)
-            if not f.metadata.get("hidden")
-        }
+        return {f.name: to_plain(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
     if isinstance(obj, dict):
         return {k: to_plain(v) for k, v in obj.items()}
     if isinstance(obj, tuple):

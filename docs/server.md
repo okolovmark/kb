@@ -110,7 +110,7 @@ kb admin remove-user ivan                             # no login any more; kb_iv
 
 A new developer gets their handle, the password and the certificate copy, in person, then runs
 `kb-setup --host ... --user ivan --sslrootcert ivan.crt` (the SHA-256 it prints is the one
-add-user printed) and `kb migrate neo4j` ([install.md](install.md), [migration.md](migration.md)).
+add-user printed) ([install.md](install.md)).
 
 `kb admin passwd` is for a password someone forgot or lost: it sets a new generated one, ends
 the developer's open sessions, and prints it once for you to hand over; it goes in their

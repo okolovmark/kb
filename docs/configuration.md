@@ -91,10 +91,6 @@ peer authentication over the socket. A config with `local = true` and a `host` t
 directory does not load. In local mode there is nobody else's kb to read: `--user`, `HANDLE:ID`,
 `kb search --team`, `kb admin` without `--host` and `kb passwd` say so and stop.
 
-A config from before the move to PostgreSQL still has a `[neo4j]` table. It loads: `kb migrate
-neo4j` reads its `bolt_port` to find the old store ([migration.md](migration.md)), `kb config show`
-leaves it out, and nothing else reads it. Delete it once the move is done.
-
 The scope of every enabled Odoo source must be `global` or a `[scopes]` name, and no two enabled
 sources may share one; both are checked when the config loads. A disabled source is not checked.
 The same holds for the git sources, whose scope may also be `personal`; a git source bound to
