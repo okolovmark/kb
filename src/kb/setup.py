@@ -29,8 +29,6 @@ from kb.runner import Runner, SubprocessRunner, format_process_error
 PLUGIN_ENV = "CLAUDE_CODE_PLUGIN_DIRS"
 PLUGIN_TAIL = "share/kb/claude-plugin"
 PROFILE_PLUGIN = "~/.nix-profile/" + PLUGIN_TAIL
-# the user unit of the Neo4j store kb ran on before (docs/migration.md)
-OLD_UNIT = Path(".config/systemd/user/neo4j-kb.service")
 SECTION = re.compile(r"^\[server\]\s*(#.*)?$", re.MULTILINE)
 NEXT_SECTION = re.compile(r"^\[", re.MULTILINE)
 # initdb, postgres --version and systemctl go through this seam; the tests replace it
@@ -345,11 +343,6 @@ def main(
         f"config:   {path}{' (written)' if changed else ''}",
         *connect_and_bootstrap(cfg, home, sslrootcert=sslrootcert, password_stdin=password_stdin),
     ]
-    if (home / OLD_UNIT).exists():
-        lines.append(
-            "neo4j:    the old neo4j-kb.service is still installed; once kb migrate neo4j has "
-            "copied it, see docs/migration.md to retire it"
-        )
     click.echo("\n".join(lines))
     if not no_claude_plugin:
         click.echo(f"claude:   {claude_line(home, dry_run=False)}")

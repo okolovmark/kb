@@ -798,12 +798,10 @@ def test_help_of_every_new_command() -> None:
         "unpin",
         "sync",
         "index",
-        "migrate",
     ):
         result = runner.invoke(main, [name, "--help"])
         assert result.exit_code == 0, (name, result.output)
     assert runner.invoke(main, ["sync", "odoo", "--help"]).exit_code == 0
-    assert runner.invoke(main, ["migrate", "neo4j", "--help"]).exit_code == 0
 
 
 # --- QC round 1 -------------------------------------------------------------------------

@@ -17,7 +17,7 @@ from kb.config import Config
 from kb.runner import Completed, Runner
 
 PRIVATE_DIR = 0o700
-# a custom-format dump starts with these bytes; a Neo4j dump does not
+# a custom-format dump starts with these bytes
 PGDMP_MAGIC = b"PGDMP"
 
 
@@ -103,10 +103,7 @@ def check_dump(path: Path) -> None:
     with path.open("rb") as fh:
         head = fh.read(len(PGDMP_MAGIC))
     if head != PGDMP_MAGIC:
-        raise BackupError(
-            f"{path} is not a kb backup (a pg_dump custom-format file); a Neo4j dump from before "
-            "the move is read by kb migrate neo4j, not restored"
-        )
+        raise BackupError(f"{path} is not a kb backup (a pg_dump custom-format file)")
 
 
 def restore(

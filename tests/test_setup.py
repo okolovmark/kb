@@ -119,11 +119,6 @@ def test_setup_connects_writes_the_password_and_bootstraps(
     assert (cfg.server.host, cfg.server.user) == (socket, "olga")
     again = setup("--no-claude-plugin")
     assert "(written)" not in again.output
-    # the old Neo4j unit, when it is still installed, is named with the way out
-    unit = home / ".config" / "systemd" / "user" / "neo4j-kb.service"
-    unit.parent.mkdir(parents=True)
-    unit.write_text("[Unit]\n")
-    assert "the old neo4j-kb.service is still installed" in setup("--no-claude-plugin").output
 
 
 def test_a_wrong_password_is_one_error(pg_server, tmp_path: Path, monkeypatch) -> None:
