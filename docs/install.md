@@ -112,7 +112,7 @@ claude-plugin`.
 `kb status` prints the server (in local mode the socket directory) and whether it answers, your
 database and role, the schema, the counter, the records, the team (every kb database you may read,
 yours included; `- (local mode: no team)` on your own machine), PostgreSQL's
-version and kb's own, `1.0.1 (d37ecb6)`: the commit the installed build comes from
+version and kb's own, `1.1.0 (d37ecb6)`: the commit the installed build comes from
 (`--version` prints the same, `kb_rev` under `--json`). It exits 1 when the server cannot be
 reached or the schema is missing or older than this kb (run `kb-setup`).
 
@@ -178,11 +178,15 @@ delivered in `kb sent`. Upgrade kb on every machine you run `kb-setup` from: `kb
 database whose schema is newer than its own kb's.
 
 A scope with several directories (an array in `[scopes]`, which `kb scope add` writes for a
-name that exists already) needs a kb newer than 1.0.1: 1.0.1 and older stop every command at
+name that exists already) needs kb 1.1.0 or newer: 1.0.1 and older stop every command at
 that config with `scopes.NAME: expected path string, got list`. Upgrade kb on a machine before
 you add a second directory to a scope there. Nothing else changes: a config whose scopes have
 one directory each reads the same to every kb, and the schema is not touched
 ([configuration.md](configuration.md#registering-a-project)).
+
+From 1.1.0 on, the `[neo4j]` table a config kept from before the move to PostgreSQL is an
+unknown key like any other, so such a config stops every command with `unknown key: neo4j`:
+delete the table. `kb migrate neo4j` is gone with it.
 
 ## Footprint
 

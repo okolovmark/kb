@@ -130,8 +130,8 @@ the entry is written as a string again once one is left.
 - **A NAME not in `[scopes]`** exits 2.
 
 The array is written only while a scope has more than one directory, so a config whose scopes
-have one each reads the same to any kb. kb 1.0.1 and older do not load an array
-([Upgrade](install.md#upgrade)).
+have one each reads the same to any kb. kb 1.1.0 is the first to load an array; 1.0.1 and
+older do not ([Upgrade](install.md#upgrade)).
 
 `kb scope list` prints every scope with its directories, one line each, the scope's name on the
 first, which is the primary (marked `(primary)` when there are others); it marks a directory
