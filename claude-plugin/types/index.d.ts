@@ -43,6 +43,17 @@ export type KbIncoming = {
   title: string
 }
 
+// One direct task of `kb --json sent --all`: a task sent from here to a teammate, and where it stands
+// in the addressee's kb (docs/adr/0017)
+export type KbSentTask = {
+  id: number
+  to: string
+  title: string
+  created: string
+  isOpen: boolean
+  state: string
+}
+
 // `kb --json show <ref>`, as much of it as the node pane draws
 export type KbNode = {
   id: number
@@ -82,8 +93,13 @@ declare module 'claude-code' {
       today: KbToday | null
       // the personal list: kb's personal view, which carries the global tasks; null until kb answered
       personal: KbToday | null
-      // which of the two lists the pane shows
-      list: 'project' | 'personal'
+      // what the pane lists: one of the two task lists, or the tasks sent to teammates
+      list: 'project' | 'personal' | 'sent'
+      // the direct tasks sent from here, the closed ones included; null until kb answered, and when kb
+      // has no team server
+      sent: KbSentTask[] | null
+      // whether the sent view lists the closed ones
+      showClosed: boolean
       // the notices waiting for a dismiss, drawn above the standup; null until kb answered
       notices: KbNotice[] | null
       // the task whose `done` waits for a yes, and the task (or notice) whose command runs

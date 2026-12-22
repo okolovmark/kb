@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ProcessRunResult, Register } from 'claude-code'
 
-import type { Journal, KbNotice, KbTask } from '../types'
+import type { Journal, KbNotice, KbSentTask, KbTask } from '../types'
 import {
   EMPTY_JOURNAL,
   closePrompt,
@@ -25,7 +25,7 @@ import {
   plusDays,
   projectTasks,
 } from './today'
-import { incomingToast, parseInbox, syncToasts } from './team'
+import { incomingToast, parseInbox, parseSent, sentColor, syncToasts } from './team'
 import { parseUpdates, updateToast } from './updates'
 
 const PANE = 'kb-today'
@@ -39,6 +39,8 @@ const LISTS = {
 } as const
 type ListId = keyof typeof LISTS
 const LIST_IDS = ['project', 'personal'] as const
+// what the pane lists: a task list, or the tasks sent to teammates (`kb sent --all`)
+type PaneList = ListId | 'sent'
 // the notices block's header and the band's count of it
 const NOTICE = { glyph: '✉', color: 'suggestion' } as const
 const REFRESH_MS = 5 * 60_000
@@ -61,6 +63,8 @@ const node = atom({ plugin: 'kb', key: 'node' } as const, null)
 const nodeLoading = atom({ plugin: 'kb', key: 'nodeLoading' } as const, null)
 const view = atom({ plugin: 'kb', key: 'view' } as const, null)
 const showOthers = atom({ plugin: 'kb', key: 'showOthers' } as const, false)
+const sent = atom({ plugin: 'kb', key: 'sent' } as const, null)
+const showClosed = atom({ plugin: 'kb', key: 'showClosed' } as const, false)
 const journal = atom({ plugin: 'kb', key: 'journal' } as const, EMPTY_JOURNAL)
 const toasted = atom({ plugin: 'kb', key: 'toasted' } as const, [])
 const toastedIncoming = atom({ plugin: 'kb', key: 'toastedIncoming' } as const, [])
@@ -74,9 +78,22 @@ function failure(run: ProcessRunResult): string {
   return (run.stderr.trim() || run.stdout.trim()).split('\n')[0]?.slice(0, 160) ?? ''
 }
 
-// the standup and the notices, which kb keeps off the standup
+// the standup, the notices, which kb keeps off the standup, and the tasks sent to teammates
 async function refreshToday($: EngineInterface): Promise<void> {
-  await Promise.all([refreshStandup($), refreshNotices($)])
+  await Promise.all([refreshStandup($), refreshNotices($), refreshSent($)])
+}
+
+// `kb sent --all` reads each addressee's kb itself, so its states are live without a team sync; a kb
+// without a team server answers with an error, and the band then shows no sent button
+async function refreshSent($: EngineInterface): Promise<void> {
+  try {
+    const run = await kb($, ['--json', 'sent', '--all'])
+    const parsed = run.exitCode === 0 ? parseSent(run.stdout) : null
+    if (parsed === null) $.ui.log(`kb: no sent tasks: ${failure(run)}`, { to: 'debug' })
+    await update($, sent, () => parsed)
+  } catch (error) {
+    $.ui.log(`kb: no sent tasks: ${String(error)}`, { to: 'debug' })
+  }
 }
 
 async function refreshStandup($: EngineInterface): Promise<void> {
@@ -157,6 +174,8 @@ async function checkTeam($: EngineInterface): Promise<void> {
     }
     const seen = await read($, toastedIncoming)
     const fresh = open.filter(found => !seen.includes(found.id))
+    // a sent task a teammate answered changed its state
+    if ((answered ?? []).length > 0) await refreshSent($)
     if (fresh.length === 0 && (answered ?? []).length === 0) return
     await update($, toastedIncoming, ids => [...ids, ...fresh.map(found => found.id)])
     for (const found of fresh) $.ui.toast(incomingToast(found))
@@ -190,7 +209,7 @@ async function showPane($: EngineInterface, id: string, title: string): Promise<
 }
 
 // a band button and /kb: the pane in front, on that list
-async function openPane($: EngineInterface, id: ListId): Promise<void> {
+async function openPane($: EngineInterface, id: PaneList): Promise<void> {
   await update($, list, () => id)
   await update($, view, () => null)
   await showPane($, PANE, TITLE)
@@ -410,6 +429,7 @@ export const register: Register = on => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const data = await read($, today)
     const own = await read($, personal)
+    const sentTasks = await read($, sent)
     const waiting = (await read($, notices))?.length ?? 0
     const j = await read($, journal)
     // the counts are the project list's; the personal button carries its own
@@ -435,6 +455,13 @@ export const register: Register = on => {
                 onPress={() => openPane($, 'personal')}
               />
             )}
+            {sentTasks !== null && sentTasks.length > 0 && (
+              <Button
+                key="kb-open-sent"
+                label={`sent (${sentTasks.filter(task => task.isOpen).length})`}
+                onPress={() => openPane($, 'sent')}
+              />
+            )}
           </Box>
         )}
         <Box key="kb-session-row" flexDirection="row" columnGap={1} alignItems="center">
@@ -458,11 +485,11 @@ export const register: Register = on => {
     )
   })
 
-  // the list view: a record view takes the pane while one is open
+  // the list view: a record view takes the pane while one is open, the sent view while it is the list
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
-    if ((await read($, view)) !== null) return next(e)
-    const { Box, Button, Text } = $.ui.resolve(e)
     const listId = await read($, list)
+    if ((await read($, view)) !== null || listId === 'sent') return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
     const otherId: ListId = listId === 'project' ? 'personal' : 'project'
     const lists = { project: await read($, today), personal: await read($, personal) }
     const data = lists[listId]
@@ -470,6 +497,7 @@ export const register: Register = on => {
     const armedId = await read($, armed)
     const busyId = await read($, busy)
     const isOthersShown = await read($, showOthers)
+    const sentTasks = await read($, sent)
     if (data === null) return <Text dimColor>kb: no standup (kb on PATH? the kb server reachable: kb status)</Text>
     const counts = countByLevel(data.tasks)
     // a CSS surface draws a bordered Box as a rounded card; the terminal would spend two rows on it
@@ -558,6 +586,9 @@ export const register: Register = on => {
           </Box>
           <Box flexDirection="row" columnGap={1} alignItems="center">
             <Button key="kb-switch" label={`→ ${LISTS[otherId].label}`} onPress={() => update($, list, () => otherId)} />
+            {sentTasks !== null && sentTasks.length > 0 && (
+              <Button key="kb-sent" label="→ sent" onPress={() => update($, list, () => 'sent')} />
+            )}
             <Button key="kb-refresh" label="refresh" onPress={() => soon($, () => refreshToday($))} />
           </Box>
         </Box>
@@ -599,6 +630,85 @@ export const register: Register = on => {
     )
   })
 
+  // the sent view: the direct tasks sent from here, each with where it stands in its addressee's kb
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if ((await read($, view)) !== null || (await read($, list)) !== 'sent') return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const tasks = await read($, sent)
+    const isClosedShown = await read($, showClosed)
+    const head = (counts: string) => (
+      <Box key="sent-head" flexDirection="row" columnGap={1} justifyContent="space-between" alignItems="center">
+        <Box flexDirection="column">
+          <Text bold>sent to teammates</Text>
+          <Text dimColor>{counts}</Text>
+        </Box>
+        <Box flexDirection="row" columnGap={1} alignItems="center">
+          <Button key="sent-back" label="→ project" onPress={() => update($, list, () => 'project')} />
+          <Button key="sent-refresh" label="refresh" onPress={() => soon($, () => refreshSent($))} />
+        </Box>
+      </Box>
+    )
+    if (tasks === null) {
+      return (
+        <Box flexDirection="column" rowGap={1}>
+          {head('kb answered no sent tasks')}
+          <Text dimColor>kb sent needs the team server: kb status</Text>
+        </Box>
+      )
+    }
+    const open = tasks.filter(task => task.isOpen)
+    const closed = tasks.filter(task => !task.isOpen)
+    const hasCards = e.surface !== 'terminal'
+
+    const card = (task: KbSentTask) => (
+      <Box
+        key={`sent-${task.id}`}
+        flexDirection="column"
+        rowGap={hasCards ? 1 : 0}
+        borderStyle={hasCards ? 'round' : undefined}
+        borderDimColor={hasCards ? true : undefined}
+      >
+        <Box flexDirection="row" columnGap={1}>
+          <Text dimColor>{`[${task.id}]`}</Text>
+          <Text dimColor={!task.isOpen}>{task.title}</Text>
+        </Box>
+        <Box flexDirection="row" columnGap={2} rowGap={1} justifyContent="space-between" alignItems="center" flexWrap="wrap">
+          <Box flexDirection="row" columnGap={1} flexWrap="wrap">
+            <Text dimColor>{task.created !== '' ? `to ${task.to} · sent ${task.created} ·` : `to ${task.to} ·`}</Text>
+            <Text color={sentColor(task)} dimColor={!task.isOpen}>
+              {task.state}
+            </Text>
+          </Box>
+          <Button key={`sent-open-${task.id}`} label="open" onPress={() => openNode($, task.id)} />
+        </Box>
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column" rowGap={1}>
+        {head(`${open.length} open · ${closed.length} closed · where each stands in its addressee's kb`)}
+        {open.length === 0 && <Text dimColor>nothing you sent is open</Text>}
+        {open.map(card)}
+        {closed.length > 0 && (
+          <Box key="sent-closed" flexDirection="column" rowGap={1}>
+            <Box flexDirection="row" columnGap={1} marginTop={1} alignItems="center">
+              <Text bold dimColor>
+                closed
+              </Text>
+              <Text dimColor>{`${closed.length}`}</Text>
+              <Button
+                key="sent-closed-toggle"
+                label={isClosedShown ? 'hide' : 'show'}
+                onPress={() => update($, showClosed, shown => !shown)}
+              />
+            </Box>
+            {isClosedShown && closed.map(card)}
+          </Box>
+        )}
+      </Box>
+    )
+  })
+
   // the record view
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     const viewing = await read($, view)
@@ -607,7 +717,9 @@ export const register: Register = on => {
     const shown = await read($, node)
     const loading = await read($, nodeLoading)
     const armedId = await read($, armed)
-    const back = <Button key="node-today" label="← today" onPress={() => backToToday($)} />
+    const back = (
+      <Button key="node-today" label={(await read($, list)) === 'sent' ? '← sent' : '← today'} onPress={() => backToToday($)} />
+    )
     if (shown?.id !== viewing) {
       return (
         <Box flexDirection="column" rowGap={1}>
