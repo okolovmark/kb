@@ -33,7 +33,7 @@ and `pull_only`: [Update tasks](#update-tasks); a direct task carries `peer`, th
 
 `kb add TITLE` creates one, a task unless `--kind` says otherwise (any kind but `term`, which
 `kb sync git` writes, and `session`, which `kb session open` does), with the scope from `--scope`,
-else the cwd inside a `[scopes]` path, else an error. Its other flags: `--body TEXT|-`,
+else the cwd inside a directory of a `[scopes]` project, else an error. Its other flags: `--body TEXT|-`,
 `--body-file F`, `--summary S`, `--slug S`, `--pin/--no-pin`, `--critical` (pinned at level
 critical, implies `--pin`; neither applies to a task), `--tag T` (repeatable, from the
 scope's vocabulary, one area required: see [Tags](#tags)), `--link REL:REF` (repeatable), the
@@ -109,7 +109,8 @@ records of that type from any area, so a rule about migrations reaches every tas
 [adr/0007](adr/0007-area-tags-from-a-repo-owned-closed-vocabulary.md),
 [adr/0008](adr/0008-type-tags-pull-knowledge-by-topic.md).
 
-- **Areas.** A project scope's areas come from `.kb/tags.toml` at its `[scopes]` path (format in
+- **Areas.** A project scope's areas come from `.kb/tags.toml` at its `[scopes]` directory, the
+  primary one of a scope with several (format in
   [configuration.md](configuration.md#kbtagstoml)), plus kb's built-in areas: `kb`,
   `claude_setup`, `tooling`, `odoo`, `workflow`, `writing`, `career`, `finance`, `home`.
   `global` and `personal` records use the built-in areas only.
@@ -487,8 +488,10 @@ session.
 ## Scopes and the view
 
 The scope filter of `today`, `next`, `search` and `index`: `--scope S` shows S plus `global`;
-without the flag, the cwd inside a `[scopes]` path selects that project, and outside every path
-everything is shown, `personal` included. `add` outside every path needs `--scope`.
+without the flag, the cwd inside a `[scopes]` directory selects that project (a project may have
+several directories, each selecting it: [adr/0018](adr/0018-a-project-scope-can-hold-several-directories.md)),
+and outside every directory everything is shown, `personal` included. `add` outside every
+directory needs `--scope`.
 
 The same view rules every command that takes a REF (`show`, `links`, `graph`, `log`, `why`,
 `done`, `skip`, `snooze`, `append`, `edit`, `pin`, `unpin`, `archive`, `supersede`, `merge`,
@@ -525,8 +528,9 @@ the database's, row-level security, not kb's:
 every link with an end in it, its search index, and the name itself. `kb scope share NAME` shows it
 again, every record with its whole history. `kb scope add NAME PATH --private` registers a scope
 hidden from the start. A new scope is shared unless said; `global` is always shared and `personal`
-always private. Nothing else changes for you: the project's directory, sources, sessions and view
-work as before, and `kb scope list` marks it `(private)`.
+always private. Nothing else changes for you: the project's directories, sources, sessions and
+view work as before, and `kb scope list` marks it `(private)`. Privacy is the scope's, so it
+covers every directory of the scope, one added later included.
 
 The database keeps the list (`private_scopes`, yours alone) and writes every record's `private`
 flag from its scope, a raw write included; the team's policies test the flag. Privacy is per

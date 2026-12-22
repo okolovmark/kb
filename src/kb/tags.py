@@ -12,7 +12,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from kb.config import Config
+from kb.config import Config, primary_dir
 
 TAGS_FILE = Path(".kb") / "tags.toml"
 NAME = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
@@ -131,8 +131,9 @@ class Vocabulary:
 
 
 def project_root(cfg: Config, scope: str) -> Path | None:
-    """The repo root of a project scope (its ``[scopes]`` path); None for global/personal."""
-    return cfg.scopes.get(scope)
+    """The repo root of a project scope (its primary ``[scopes]`` directory, the first of
+    several); None for global/personal."""
+    return primary_dir(cfg, scope)
 
 
 def tags_file(cfg: Config, scope: str) -> Path | None:

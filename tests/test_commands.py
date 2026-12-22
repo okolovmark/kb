@@ -71,6 +71,34 @@ def test_add_scope_from_cwd_and_refusal_outside(kb_env, monkeypatch) -> None:
     assert "unknown scope 'nope'; one of global, personal, proj" in bad.output
 
 
+def test_every_directory_of_a_scope_selects_it(kb_env, monkeypatch) -> None:
+    """A second directory of `proj` (the project's checkout for the next platform version, say)
+    is `proj`: kb add writes there, checked against the areas of the primary directory's
+    .kb/tags.toml, either directory shows what the other wrote, and the scope made private
+    covers what is written from any of them."""
+    second = kb_env.home / "proj-next"
+    (second / "src").mkdir(parents=True)
+    added = CliRunner().invoke(main, ["scope", "add", "proj", str(second)])  # no --tag for it
+    assert added.exit_code == 0, added.output
+    monkeypatch.chdir(second / "src")
+    assert kb("scope", "which").output.strip() == "proj"
+    rec = kb_json("add", "from the next checkout", "--tag", "demo")
+    assert (rec["scope"], rec["tags"]) == ("proj", ["demo"])
+    personal = kb_json("add", "mine", "--scope", "personal")
+    refused = kb("show", str(personal["id"]), code=1)
+    assert "mine" not in refused.output  # the view is proj + global, as in the first directory
+    monkeypatch.chdir(kb_env.proj)
+    assert kb_json("show", str(rec["id"]))["title"] == "from the next checkout"
+    kb("scope", "private", "proj")
+    monkeypatch.chdir(second)
+    later = kb_json("add", "after it went private", "--tag", "demo")
+    assert kb_json("show", str(later["id"]))["private"] is True
+    assert kb_json("show", str(rec["id"]))["private"] is True
+    (row,) = kb_json("scope", "list")["scopes"]
+    assert row["private"] is True
+    assert [d["path"] for d in row["dirs"]] == [str(kb_env.proj), str(second)]
+
+
 @pytest.mark.usefixtures("kb_env")
 def test_add_non_task_kinds_get_unique_slugs_and_pins() -> None:
     first = kb("add", "Deploy Checklist: prod!", "--kind", "howto", "--scope", "proj")

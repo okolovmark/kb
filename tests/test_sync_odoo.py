@@ -1332,6 +1332,22 @@ def test_a_plain_sync_takes_the_source_of_the_cwd_scope(
     assert len(odoo.calls) > calls
 
 
+def test_a_plain_sync_from_any_directory_of_the_scope(kb_env, odoo: FakeOdoo, monkeypatch) -> None:
+    """A scope with two directories has its one source, synced from either into the scope."""
+    configure(kb_env, odoo.url)
+    second = kb_env.home / "proj-next" / "addons"
+    second.mkdir(parents=True)
+    runner = CliRunner()
+    added = runner.invoke(main, ["scope", "add", "proj", str(second.parent)])
+    assert added.exit_code == 0, added.output
+    monkeypatch.chdir(second)
+    assert_first_run(odoo, runner.invoke(main, ["sync", "odoo"]))
+    assert len(odoo_tasks(kb_env, "proj")) == 3
+    monkeypatch.chdir(kb_env.proj)
+    again = runner.invoke(main, ["sync", "odoo"])
+    assert again.output.strip() == "odoo: 3 open tasks, 0 new, 0 updated, 0 closed"
+
+
 def test_no_source_bound_to_the_scope_is_a_silent_no_op(
     kb_env, odoo: FakeOdoo, warehouse: FakeOdoo, monkeypatch
 ) -> None:

@@ -177,6 +177,13 @@ still readable, though `kb updates --team` names one without the columns of upda
 delivered in `kb sent`. Upgrade kb on every machine you run `kb-setup` from: `kb-setup` refuses a
 database whose schema is newer than its own kb's.
 
+A scope with several directories (an array in `[scopes]`, which `kb scope add` writes for a
+name that exists already) needs a kb newer than 1.0.1: 1.0.1 and older stop every command at
+that config with `scopes.NAME: expected path string, got list`. Upgrade kb on a machine before
+you add a second directory to a scope there. Nothing else changes: a config whose scopes have
+one directory each reads the same to every kb, and the schema is not touched
+([configuration.md](configuration.md#registering-a-project)).
+
 ## Footprint
 
 With a team server, nothing on your machine but the package and three small files. In local mode

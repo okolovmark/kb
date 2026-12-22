@@ -352,34 +352,43 @@ class ScopeTakenError(click.ClickException):
 
 @main.group(
     "scope",
-    help="Project scopes in [scopes]: register, list, find a path's, give one a decision-record "
-    "key prefix or a glossary.",
+    help="Project scopes in [scopes]: register a directory, take one out, list, find a path's, "
+    "give one a decision-record key prefix or a glossary.",
 )
 def scope_group() -> None:
     """Group for the scope subcommands."""
     pass
 
 
-@scope_group.command("add", help="Register PATH as scope NAME in [scopes]; safe to re-run.")
+@scope_group.command(
+    "add",
+    help="Register PATH as a directory of scope NAME in [scopes]: a new scope, or one more "
+    "directory of NAME; safe to re-run.",
+)
 @click.argument("name")
 @click.argument("path", default=".")
-@click.option("--force", is_flag=True, help="Point an existing NAME at PATH instead.")
+@click.option("--force", is_flag=True, help="Make PATH NAME's one directory instead.")
+@click.option(
+    "--primary",
+    is_flag=True,
+    help="Make PATH NAME's primary directory, the one its git source and tags are read from.",
+)
 @click.option(
     "--private", "private", is_flag=True, help="Hide NAME from the team too (kb scope private)."
 )
 @pass_app
-def scope_add(app: App, name: str, path: str, force: bool, private: bool) -> None:
-    """Insert or rewrite one line of [scopes]; every other line of the file stays as it is.
+def scope_add(app: App, name: str, path: str, *, force: bool, primary: bool, private: bool) -> None:
+    """Insert or rewrite NAME's entry of [scopes]; every other line of the file stays as it is.
 
-    Exit 0 when added or already there, 6 when NAME points elsewhere (without --force) or
-    PATH already belongs to another scope. --private marks NAME private in the database first:
-    with the server out of reach nothing is written, so no scope is registered unhidden.
+    Exit 0 when added or already there, 6 when PATH already belongs to another scope (even
+    with --force). --private marks NAME private in the database first: with the server out of
+    reach nothing is written, so no scope is registered unhidden.
     """
     file = config_path(app.home)
     target = scopes.normalise(path, app.home, Path.cwd())
     before = file.read_text() if file.exists() else None
     try:
-        text, outcome = scopes.add(before, name, target, app.home, force=force)
+        text, outcome = scopes.add(before, name, target, app.home, force=force, primary=primary)
     except scopes.ScopeConflictError as exc:
         raise ScopeTakenError(str(exc)) from exc
     except scopes.ScopeNameError as exc:
@@ -394,22 +403,76 @@ def scope_add(app: App, name: str, path: str, force: bool, private: bool) -> Non
         # the loaded config predates the write; nothing else in this run reads it again
         app._cfg = None
         load(path=file, home=app.home)  # a bad write fails here, loudly, not in the next command
-    words = {"added": "added", "updated": "now points at", "exists": "already"}
-    line = (
-        f"scope {outcome.name} {words[outcome.action]} {outcome.path}"
-        if outcome.action != "added"
-        else f"scope {outcome.name} added: {outcome.path} ({file})"
-    )
+    lines = {
+        "added": f"scope {outcome.name} added: {outcome.path} ({file})",
+        "extended": f"scope {outcome.name} also covers {outcome.path} "
+        f"({directories(outcome.paths)}) ({file})",
+        "primary": f"scope {outcome.name}'s primary directory is now {outcome.path} "
+        f"({directories(outcome.paths)})",
+        "updated": f"scope {outcome.name} now points at {outcome.path}",
+        "exists": f"scope {outcome.name} already {outcome.path}",
+    }
+    line = lines[outcome.action]
     data: dict[str, Any] = {
         "action": outcome.action,
         "name": outcome.name,
         "path": outcome.path,
+        "paths": list(outcome.paths),
         "file": str(file),
     }
     if private:
         data["private"] = True
         line += f"\n{private_line(outcome.name, hidden or 0)}"
     app.emit(data, line)
+
+
+def directories(paths: tuple[str, ...]) -> str:
+    """A scope's directories counted, with its primary: ``2 directories, primary ~/a``."""
+    if len(paths) == 1:
+        return f"1 directory: {paths[0]}"
+    return f"{len(paths)} directories, primary {paths[0]}"
+
+
+@scope_group.command(
+    "remove",
+    help="Take PATH out of the directories of scope NAME in [scopes]; the scope and its other "
+    "directories stay. Safe to re-run.",
+)
+@click.argument("name")
+@click.argument("path")
+@pass_app
+def scope_remove(app: App, name: str, path: str) -> None:
+    """Rewrite NAME's entry of [scopes] without PATH; every other line of the file stays.
+
+    Exit 0 when removed or not NAME's anyway, 6 when PATH is NAME's only directory (a scope
+    keeps one), 2 for a NAME not in [scopes]. Nothing is written unless the new file loads.
+    """
+    file = config_path(app.home)
+    target = scopes.normalise(path, app.home, Path.cwd())
+    before = file.read_text() if file.exists() else None
+    try:
+        text, outcome = scopes.remove(before, name, target, app.home)
+    except scopes.ScopeConflictError as exc:
+        raise ScopeTakenError(str(exc)) from exc
+    except scopes.ScopeNameError as exc:
+        raise click.UsageError(str(exc)) from exc
+    if outcome.action != "absent":
+        _write_loading(app, file, text)
+    line = (
+        f"scope {outcome.name} no longer covers {outcome.path} ({directories(outcome.paths)})"
+        if outcome.action == "removed"
+        else f"scope {outcome.name} does not cover {outcome.path} ({directories(outcome.paths)})"
+    )
+    app.emit(
+        {
+            "action": outcome.action,
+            "name": outcome.name,
+            "path": outcome.path,
+            "paths": list(outcome.paths),
+            "file": str(file),
+        },
+        line,
+    )
 
 
 def private_line(name: str, hidden: int) -> str:
@@ -585,34 +648,44 @@ def _write_loading(app: App, file: Path, text: str) -> None:
 
 @scope_group.command(
     "list",
-    help="Every scope in [scopes]: name, path, whether it exists, whether it is private.",
+    help="Every scope in [scopes]: name, directories, whether each exists, whether it is private.",
 )
 @pass_app
 def scope_list(app: App) -> None:
-    """One line per scope; a missing directory and a private scope are marked. Which scopes
-    are private is your database's: with the server out of reach the list says it does not
-    know (``private`` null under --json)."""
+    """One line per directory, the scope's name on its first (its primary, marked when it has
+    others); a missing directory and a private scope are marked. Under --json ``path`` and
+    ``exists`` are the primary's and ``dirs`` holds every one. Which scopes are private is your
+    database's: with the server out of reach the list says it does not know (``private`` null
+    under --json)."""
     try:
         with app.connect() as conn, db.transaction(conn, read_only=True) as tx:
             hidden: set[str] | None = set(db.private_scopes(tx))
     except DB_ERRORS as exc:
         hidden = None
         unknown = db.first_line(exc) if isinstance(exc, psycopg.Error) else str(exc)
-    rows = [
-        {
-            "name": name,
-            "path": scopes.display(path, app.home),
-            "exists": path.exists(),
-            "private": None if hidden is None else name in hidden,
-        }
-        for name, path in app.cfg.scopes.items()
-    ]
+    rows = []
+    for name, paths in app.cfg.scopes.items():
+        dirs = [{"path": scopes.display(p, app.home), "exists": p.exists()} for p in paths]
+        rows.append(
+            {
+                "name": name,
+                "path": dirs[0]["path"],
+                "exists": dirs[0]["exists"],
+                "dirs": dirs,
+                "private": None if hidden is None else name in hidden,
+            }
+        )
     width = max((len(r["name"]) for r in rows), default=0)
-    text = "\n".join(
-        f"{r['name']:<{width}}  {r['path']}{'' if r['exists'] else '  (missing)'}"
-        f"{'  (private)' if r['private'] else ''}"
-        for r in rows
-    )
+    out: list[str] = []
+    for r in rows:
+        for i, d in enumerate(r["dirs"]):
+            marks = "" if d["exists"] else "  (missing)"
+            if i == 0 and len(r["dirs"]) > 1:
+                marks += "  (primary)"
+            if i == 0 and r["private"]:
+                marks += "  (private)"
+            out.append(f"{r['name'] if i == 0 else '':<{width}}  {d['path']}{marks}")
+    text = "\n".join(out)
     if rows and hidden is None:
         text += f"\nwhich are private is unknown: {unknown}"
     app.emit({"scopes": rows}, text or "no scopes configured: kb scope add NAME PATH")
@@ -622,7 +695,8 @@ def scope_list(app: App) -> None:
 @click.argument("path", default=".")
 @pass_app
 def scope_which(app: App, path: str) -> None:
-    """Print the scope name; the longest matching path wins, as everywhere in kb."""
+    """Print the scope name; the longest matching directory wins, of whichever scope, as
+    everywhere in kb."""
     target = scopes.normalise(path, app.home, Path.cwd())
     name = scopes.scope_of(app.cfg.scopes, target)
     if name is None:
@@ -969,7 +1043,8 @@ def check_scope(cfg: Config, name: str) -> str:
 
 
 def cwd_scope(cfg: Config) -> str | None:
-    """The ``[scopes]`` name whose path contains the cwd (the longest wins), else None."""
+    """The ``[scopes]`` name one of whose directories contains the cwd (the longest directory
+    wins), else None."""
     return scopes.scope_of(cfg.scopes, Path.cwd())
 
 

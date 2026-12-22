@@ -179,9 +179,10 @@ theirs, or turns loud with their reason when they decline it. Only the two of yo
 `kb inbox` lists the ones sent to you, `kb sent` the ones you sent; in Claude Code the band's
 `sent` button lists them with where each stands.
 
-A **scope** is `global`, `personal`, or the name of a project directory you configured. What you see
-depends on where you stand: inside a project you see that project plus `global`, and `--scope
-personal` is how you look at the rest. The team reads every scope of yours but `personal` and the
+A **scope** is `global`, `personal`, or the name of a project you configured, with one directory
+or several (a project's checkout for a new version of its platform beside the old one, say). What
+you see depends on where you stand: inside a project you see that project plus `global`, and
+`--scope personal` is how you look at the rest. The team reads every scope of yours but `personal` and the
 projects you made private.
 
 **Events** are rows of their own, so a record carries its own history: every edit, completion, skip,
@@ -207,7 +208,7 @@ and wrong types are errors, so a typo is loud. The keys most people touch:
 | Key | Default | Decides |
 | --- | --- | --- |
 | `general.timezone` | `Asia/Manila` | which day "today" means |
-| `scopes` | empty | project name to directory, the map behind the scope view; `kb scope add NAME` registers the current directory |
+| `scopes` | empty | project name to directory, or to several (the first is the primary), the map behind the scope view; `kb scope add NAME` registers the current directory, as one more directory of an existing NAME |
 | `calendar.country` | `PH` | whose public holidays are not working days |
 | `escalation.*` | 14/7/2 calendar days, 5/10/15 working days | when each schedule starts speaking up |
 | `sources.odoo.<name>.enabled` | `false` | pull your open tickets in as tasks, with their areas, links, brief and estimate where the Odoo has them, and the project's decision records; one source per Odoo, each bound to a scope |
