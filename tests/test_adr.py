@@ -199,6 +199,21 @@ def test_front_matter_comes_from_the_default_branch_only(kb_env, repo: Path) -> 
     assert "PRJ-ADR-8" in decisions(kb_env)
 
 
+def test_a_scope_s_git_source_reads_its_primary_directory(kb_env, repo: Path, monkeypatch) -> None:
+    """From another directory of the scope a plain sync takes the scope's source, which reads
+    the primary directory's checkout; --primary on the other one moves the source there."""
+    second = kb_env.home / "proj-next"
+    second.mkdir()
+    kb("scope", "add", "proj", str(second))
+    monkeypatch.chdir(second)
+    result = kb("sync", "git")
+    assert result.output.startswith("git: 5 decision records, 3 new, 0 updated, 0 archived")
+    assert sorted(decisions(kb_env)) == ["PRJ-ADR-1", "PRJ-ADR-2", "PRJ-ADR-3"]
+    kb("scope", "add", "proj", str(second), "--primary")
+    moved = kb("sync", "git")  # the new primary is no clone: the source fails alone, exit 0
+    assert moved.output.startswith(f"kb sync git: {second}: origin/HEAD is not set")
+
+
 def test_a_git_record_follows_main_and_is_a_read_only_copy(kb_env, repo: Path) -> None:
     kb("sync", "git", "--scope", "proj")
     commit(

@@ -26,6 +26,7 @@ local = false                            # true: kb runs its own PostgreSQL here
 
 [scopes]                                 # name = absolute path; cwd inside -> that scope
 # my-project = "~/projects/my-project"
+# shop = ["~/projects/shop-16", "~/projects/shop-20"]   # several directories; the first is primary
 
 [sources.odoo.default]                   # one table per Odoo: [sources.odoo.<name>]
 enabled = false
@@ -40,7 +41,7 @@ timeout = 10                             # seconds per RPC call
 
 [sources.git.default]                    # one table per repo: [sources.git.<name>]
 enabled = false
-path = ""                                # the checkout; empty = the [scopes] path of scope
+path = ""                                # the checkout; empty = the primary [scopes] path of scope
 scope = ""                               # kb scope the records get, one source per scope
 prefix = ""                              # docs/adr keyed <prefix>-ADR-<n>: KB-ADR-11; empty = none
 glossary = "CONTEXT.md"                  # one term record per **Term**:; empty = none
@@ -212,7 +213,9 @@ class Config:
 
     general: General
     server: Server
-    scopes: dict[str, Path]
+    # a project scope's directories, the primary first; a scope with one, as most have, is
+    # written as a string in the file, with several as an array
+    scopes: dict[str, tuple[Path, ...]]
     sources: Sources
     calendar: Calendar
     escalation: Escalation
@@ -262,6 +265,7 @@ def load(path: Path | None = None, home: Path | None = None) -> Config:
         for kind in ("odoo", "git"):
             if isinstance(mine, dict) and kind in mine:
                 data["sources"][kind] = mine[kind]
+    data["scopes"] = _scope_dirs(data.get("scopes"))
     legacy = False
     sources = data.get("sources")
     if isinstance(sources, dict) and "odoo" in sources:
@@ -319,12 +323,41 @@ def _git_sources(raw: dict[str, Any], template: dict[str, Any], home: Path) -> d
     }
 
 
+def _scope_dirs(raw: Any) -> Any:
+    """``[scopes]`` with every value an array: a string is one directory (every config before
+    a scope could hold several), an array of strings several, the primary first."""
+    if not isinstance(raw, dict):
+        return raw  # _build names the type error
+    dirs: dict[str, Any] = {}
+    for name, value in raw.items():
+        if isinstance(value, str):
+            dirs[name] = [value]
+        elif isinstance(value, list) and value:
+            dirs[name] = value  # _coerce checks each one is a path string
+        elif isinstance(value, list):
+            raise ConfigError(f"scopes.{name}: an empty array names no directory")
+        else:
+            raise ConfigError(
+                f"scopes.{name}: expected path string or array of path strings, "
+                f"got {type(value).__name__}"
+            )
+    return dirs
+
+
+def primary_dir(cfg: Config, scope: str) -> Path | None:
+    """The primary directory of a project scope, the first of its ``[scopes]`` entry: the one
+    read where a scope needs one path (its git checkout, its ``.kb/tags.toml``); None for a
+    scope with no entry (global, personal)."""
+    dirs = cfg.scopes.get(scope)
+    return dirs[0] if dirs else None
+
+
 def git_path(cfg: Config, source: GitSource) -> Path | None:
-    """The checkout a git source reads: its ``path``, else the ``[scopes]`` path of its scope;
-    None when it has neither (a source bound to global or personal names its path)."""
+    """The checkout a git source reads: its ``path``, else the primary ``[scopes]`` directory of
+    its scope; None when it has neither (a source bound to global or personal names its path)."""
     if source.path != Path():  # path = "" loads as Path("")
         return source.path
-    return cfg.scopes.get(source.scope)
+    return primary_dir(cfg, source.scope)
 
 
 def _check_decision_records(cfg: Config) -> None:
@@ -511,7 +544,14 @@ def _type_error(key: str, expected: str, value: Any) -> ConfigError:
 
 
 def to_plain(obj: Any) -> Any:
-    """Config as nested dicts/lists/str (Paths as strings), for TOML and JSON output."""
+    """Config as nested dicts/lists/str (Paths as strings), for TOML and JSON output. A scope
+    with one directory is a string, as the file has it; with several, an array."""
+    if isinstance(obj, Config):
+        plain = {f.name: to_plain(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
+        plain["scopes"] = {
+            name: dirs[0] if len(dirs) == 1 else dirs for name, dirs in plain["scopes"].items()
+        }
+        return plain
     if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
         return {f.name: to_plain(getattr(obj, f.name)) for f in dataclasses.fields(obj)}
     if isinstance(obj, dict):

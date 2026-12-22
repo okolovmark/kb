@@ -24,6 +24,7 @@ local = false                            # true: kb runs its own PostgreSQL here
 
 [scopes]                                 # name = absolute path; cwd inside -> that scope
 # my-project = "~/projects/my-project"
+# shop = ["~/projects/shop-16", "~/projects/shop-20"]   # several directories; the first is primary
 
 [sources.odoo.default]                   # one table per Odoo: [sources.odoo.<name>]
 enabled = false
@@ -38,7 +39,7 @@ timeout = 10                             # seconds per RPC call
 
 [sources.git.default]                    # one table per repo: [sources.git.<name>]
 enabled = false
-path = ""                                # the checkout; empty = the [scopes] path of scope
+path = ""                                # the checkout; empty = the primary [scopes] path of scope
 scope = ""                               # kb scope the records get, one source per scope
 prefix = ""                              # docs/adr keyed <prefix>-ADR-<n>: KB-ADR-11; empty = none
 glossary = "CONTEXT.md"                  # one term record per **Term**:; empty = none
@@ -103,21 +104,47 @@ an `[adr.prefixes]` value) is upper case letters and digits, a letter first, and
 ### Registering a project
 
 `kb scope add NAME [PATH]` writes `NAME = "PATH"` into `[scopes]` (PATH defaults to the current
-directory and is stored with `~` for your home). It changes one line and leaves every other line
-and comment of the file as it was, so a hand-edited config stays readable.
-- **Re-running is safe.** The same pair again exits 0 and writes nothing.
-- **A name that already points elsewhere** exits 6. Add `--force` to rewrite that one line.
-- **A directory that already belongs to another scope** exits 6 even with `--force`. Renaming a scope
-  would leave its records behind, so do that by hand.
+directory and is stored with `~` for your home). It changes NAME's entry and leaves every other
+line and comment of the file as it was, so a hand-edited config stays readable.
+- **Re-running is safe.** A directory NAME has already exits 0 and writes nothing.
+- **A name that exists already** takes PATH as one more directory, after the others: its entry
+  becomes an array, `NAME = ["~/projects/shop-16", "~/projects/shop-20"]`. That is how a
+  project's checkout for a new version of its platform shares the scope of its old checkout:
+  the same tickets, pinned rules and records from either
+  ([adr/0018](adr/0018-a-project-scope-can-hold-several-directories.md)).
+- **`--primary`** puts PATH first, or moves it there when NAME has it already. The first
+  directory is the scope's primary: where a scope needs one path, its `.kb/tags.toml` and the
+  checkout of a [git source](#git-sources) without a `path`, it is the primary's.
+- **`--force`** makes PATH NAME's one directory: the entry is rewritten to `NAME = "PATH"`.
+- **A directory that already belongs to another scope** exits 6, with `--force` or without: a
+  directory belongs to one scope, and renaming a scope would leave its records behind, so do
+  that by hand.
 - **Reserved names:** `global`, `personal` and `all` are kb's own and cannot be taken.
 
-`kb scope list` prints every scope with its path and marks a path that no longer exists, and a
-scope you made private (`kb scope private NAME`, or `kb scope add NAME PATH --private`): which are
-private is your database's, not the config's, so with the server out of reach the list says it does
-not know ([model.md](model.md#private-projects)).
-`kb scope which [PATH]` prints the scope a directory is in (the longest matching path wins, the
-same rule every command uses for the current directory) and exits 3 when it is in none, which is
-how a project's session hook can tell that the project is not registered yet.
+`kb scope remove NAME PATH` takes PATH out of NAME's directories (a directory deleted from disk
+too); the others stay in their order, the next one becoming the primary when PATH was it, and
+the entry is written as a string again once one is left.
+- **Re-running is safe.** A PATH that is not NAME's exits 0 and writes nothing.
+- **NAME's only directory** exits 6: a scope keeps one. Taking a scope out of `[scopes]` would
+  leave its records and sources behind, so do that by hand.
+- **A NAME not in `[scopes]`** exits 2.
+
+The array is written only while a scope has more than one directory, so a config whose scopes
+have one each reads the same to any kb. kb 1.0.1 and older do not load an array
+([Upgrade](install.md#upgrade)).
+
+`kb scope list` prints every scope with its directories, one line each, the scope's name on the
+first, which is the primary (marked `(primary)` when there are others); it marks a directory
+that no longer exists, and a scope you made private (`kb scope private NAME`, or
+`kb scope add NAME PATH --private`). Which are private is your database's, not the config's, so
+with the server out of reach the list says it does not know
+([model.md](model.md#private-projects)). Privacy is the scope's: it covers every directory. Under
+`--json` each scope has `path` and `exists` of its primary, and `dirs`, every directory with its
+`path` and `exists`.
+`kb scope which [PATH]` prints the scope a directory is in (the longest matching directory wins,
+of whichever scope, the same rule every command uses for the current directory) and exits 3 when
+it is in none, which is how a project's session hook can tell that the project is not registered
+yet.
 
 `kb scope adr NAME PREFIX` gives the scope NAME its [decision record](#decision-records) key
 prefix: `NAME = "PREFIX"` in `[adr.prefixes]`, for a project in kb mode. With `--git` it writes
@@ -166,8 +193,8 @@ database kb_<you>: <reason>`, within `[server] connect_timeout`; `today`, `next`
 
 ## .kb/tags.toml
 
-A project's area tags, in its repository: `<[scopes] path>/.kb/tags.toml`. The project owns the
-file and changes it like code; kb only reads it, and `kb tags init` writes a seed when there is
+A project's area tags, in its repository: `<[scopes] path>/.kb/tags.toml`, at the primary
+directory of a scope with several. The project owns the file and changes it like code; kb only reads it, and `kb tags init` writes a seed when there is
 none.
 
 ```toml
@@ -375,7 +402,7 @@ shop = "~/projects/shop"
 
 [sources.git.kb]
 enabled = true
-scope = "kb"          # path left out: the scope's [scopes] path
+scope = "kb"          # path left out: the scope's [scopes] path, its primary one
 prefix = "KB"         # KB-ADR-11 for docs/adr/0011-<slug>.md; CONTEXT.md read too
 
 [sources.git.shop]

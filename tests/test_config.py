@@ -1,3 +1,4 @@
+import json
 import tomllib
 from pathlib import Path
 
@@ -5,7 +6,7 @@ import pytest
 from click.testing import CliRunner
 
 from kb.cli import main
-from kb.config import ConfigError, dump_toml, git_path, load, render_default
+from kb.config import ConfigError, dump_toml, git_path, load, primary_dir, render_default
 
 
 def test_defaults_when_file_is_absent(tmp_path: Path) -> None:
@@ -86,8 +87,8 @@ def test_override_file_and_tilde_expansion(tmp_path: Path) -> None:
     )
     assert cfg.server.password_file == tmp_path / "kb-auth"
     assert cfg.scopes == {
-        "project-16": tmp_path / "projects" / "project-16",
-        "abs": Path("/srv/x"),
+        "project-16": (tmp_path / "projects" / "project-16",),
+        "abs": (Path("/srv/x"),),
     }
     assert cfg.calendar.extra_days_off == ("2026-12-24",)
     # the user's sources replace the default placeholder; each takes the keys it omits from it
@@ -309,7 +310,10 @@ def test_kb_config_env_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         ('[server]\nuser = "Mark"\n', "server.user: 'Mark' is not a handle"),
         ('[server]\nsslmode = "on"\n', "server.sslmode: 'on' is not one of"),
         ('[calendar]\nextra_days_off = "2026-01-01"\n', "calendar.extra_days_off: expected array"),
-        ("[scopes]\nfoo = 3\n", "scopes.foo: expected path string, got int"),
+        ("[scopes]\nfoo = 3\n", "scopes.foo: expected path string or array of path strings"),
+        ("[scopes]\nfoo = []\n", "scopes.foo: an empty array names no directory"),
+        ('[scopes]\nfoo = ["/a", 3]\n', r"scopes.foo\[1\]: expected path string, got int"),
+        ("scopes = 3\n", "scopes: expected table, got int"),
     ],
 )
 def test_invalid_config_raises_naming_the_key(tmp_path: Path, content: str, message: str) -> None:
@@ -317,6 +321,52 @@ def test_invalid_config_raises_naming_the_key(tmp_path: Path, content: str, mess
     file.write_text(content)
     with pytest.raises(ConfigError, match=message):
         load(path=file, home=tmp_path)
+
+
+def test_a_scope_holds_one_directory_or_several(tmp_path: Path) -> None:
+    """A string is one directory, as every config before several had it; an array is several,
+    the first the primary. The two shapes of one directory load the same."""
+    file = tmp_path / "config.toml"
+    file.write_text(
+        '[scopes]\none = "~/projects/one"\n'
+        'both = ["~/projects/both-16", "/srv/both-20"]\n'
+        '[sources.git.both]\nenabled = true\nscope = "both"\nprefix = "BOTH"\n'
+    )
+    cfg = load(path=file, home=tmp_path)
+    assert cfg.scopes == {
+        "one": (tmp_path / "projects" / "one",),
+        "both": (tmp_path / "projects" / "both-16", Path("/srv/both-20")),
+    }
+    assert primary_dir(cfg, "both") == tmp_path / "projects" / "both-16"
+    assert primary_dir(cfg, "one") == tmp_path / "projects" / "one"
+    assert primary_dir(cfg, "global") is None
+    # a git source without a path reads the scope's primary directory
+    assert git_path(cfg, cfg.sources.git["both"]) == tmp_path / "projects" / "both-16"
+    as_list = tmp_path / "list.toml"
+    as_list.write_text(file.read_text().replace('"~/projects/one"', '["~/projects/one"]'))
+    assert load(path=as_list, home=tmp_path) == cfg
+
+
+def test_config_show_writes_each_scope_as_the_file_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One directory a string, several an array: an older reader of kb config show --json
+    meets the shape it knows for every scope that has one directory."""
+    file = tmp_path / "config.toml"
+    file.write_text('[scopes]\none = "/srv/one"\nboth = ["/srv/both-16", "/srv/both-20"]\n')
+    monkeypatch.setenv("KB_CONFIG", str(file))
+    runner = CliRunner()
+    shown = runner.invoke(main, ["config", "show"])
+    assert shown.exit_code == 0, shown.output
+    assert 'one = "/srv/one"\nboth = ["/srv/both-16", "/srv/both-20"]' in shown.output
+    as_json = runner.invoke(main, ["--json", "config", "show"])
+    assert json.loads(as_json.output)["scopes"] == {
+        "one": "/srv/one",
+        "both": ["/srv/both-16", "/srv/both-20"],
+    }
+    again = tmp_path / "again.toml"
+    again.write_text(dump_toml(load(path=file, home=tmp_path)))
+    assert load(path=again, home=tmp_path) == load(path=file, home=tmp_path)
 
 
 def test_dump_toml_round_trips(tmp_path: Path) -> None:
