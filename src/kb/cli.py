@@ -3385,16 +3385,26 @@ class _DryRun(Exception):  # noqa: N818 - a rollback carrying its result, not an
 )
 @click.option("--scope", "scope_flag", help="The source bound to this scope; default: the cwd's.")
 @click.option("--all", "every", is_flag=True, help="Every enabled source, one after the other.")
+@click.option(
+    "--new-source",
+    is_flag=True,
+    help="Take the answer of another Odoo or project than the last sync's, which is refused.",
+)
 @json_option
 @pass_app
-def sync_odoo_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) -> None:
+def sync_odoo_cmd(
+    app: App, dry_run: bool, scope_flag: str | None, every: bool, new_source: bool
+) -> None:
     """The enabled source bound to the cwd scope (``--scope``'s): none is silent, as the session
     hook runs this in every project. ``--all``: every enabled source. Per source, a failure is
     Meta ok=false and one stderr line, the next source still runs, and the exit is 0. A dry run
     reads Odoo, runs the whole upsert in a transaction it rolls back, and records nothing, not
-    even a failure."""
+    even a failure. An answer that looks like another Odoo's or project's (sync_odoo.compare) is a
+    failure unless ``--new-source`` takes it; a dry run says so and shows what it would do."""
     if every and scope_flag:
         raise click.UsageError("--all and --scope are exclusive")
+    if every and new_source:
+        raise click.UsageError("--new-source is for one source: --scope, not --all")
     cfg = app.cfg
     at = calendar.now(cfg)
     chosen = cfg.sources.enabled_odoo()
@@ -3404,7 +3414,8 @@ def sync_odoo_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) 
         if not chosen and scope_flag:
             click.echo(f"kb sync odoo: no enabled source has the scope {scope_flag!r}", err=True)
     outcomes = [
-        _sync_source(app, name, source, at, dry_run=dry_run) for name, source in chosen.items()
+        _sync_source(app, name, source, at, dry_run=dry_run, new_source=new_source)
+        for name, source in chosen.items()
     ]
     if app.as_json:
         if every:
@@ -3420,7 +3431,7 @@ def sync_odoo_cmd(app: App, dry_run: bool, scope_flag: str | None, every: bool) 
 
 
 def _sync_source(
-    app: App, name: str, source: OdooSource, at: dt.datetime, *, dry_run: bool
+    app: App, name: str, source: OdooSource, at: dt.datetime, *, dry_run: bool, new_source: bool
 ) -> tuple[list[str] | None, dict[str, Any]]:
     """One source's sync: its summary lines and JSON. A failure gives None for the lines and
     the error in the JSON, after Meta ok=false (not in a dry run) and one stderr line."""
@@ -3436,7 +3447,24 @@ def _sync_source(
 
         def work(tx: Tx) -> tuple[sync_odoo.SyncResult, int | None]:
             previous = sync_odoo.read_status(tx, name) or {}
-            result = sync_odoo.upsert(tx, fetched.tasks, cfg, source, at=at, session=app.session)
+            compared = sync_odoo.compare(tx, name, source, fetched, at)
+            if compared.doubts and not (dry_run or new_source):
+                why = "; ".join(compared.doubts)
+                raise sync_odoo.RefusedError(
+                    f"refused, this looks like another Odoo or project: {why}. "
+                    "Check the source in the config and kb sync odoo --dry-run; if the change is "
+                    "right, kb sync odoo --new-source"
+                )
+            result = sync_odoo.upsert(
+                tx,
+                fetched.tasks,
+                cfg,
+                source,
+                at=at,
+                session=app.session,
+                ids_since=compared.came_from["ids_since"],
+            )
+            result.doubts = compared.doubts
             if fetched.decisions is not None:
                 result.decisions = sync_odoo.upsert_decisions(
                     tx, fetched.decisions, cfg, source, at=at, session=app.session
@@ -3452,6 +3480,7 @@ def _sync_source(
                 count=len(fetched.tasks),
                 untracked=len(result.untracked),
                 decisions=result.decisions.count if result.decisions is not None else None,
+                came_from=compared.came_from,
             )
             return result, previous.get("untracked")
 
@@ -3468,7 +3497,8 @@ def _sync_source(
     ) as exc:
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
         if not dry_run:
-            _record_sync_failure(app, name, at, message, len(rows) if rows is not None else None)
+            taken = rows is not None and not isinstance(exc, sync_odoo.RefusedError)
+            _record_sync_failure(app, name, at, message, len(rows or []) if taken else None)
         click.echo(f"kb sync odoo{label}: {message}", err=True)
         return None, {**tag, "error": message}
     if dry_run:

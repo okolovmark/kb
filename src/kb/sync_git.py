@@ -353,7 +353,6 @@ def file_row(file: AdrFile, number: int, prefix: str, vocab: tags.Vocabulary) ->
     modules = [m.strip().lower() for m in _list(meta, "modules")]
     areas = [a.strip().lower() for a in _list(meta, "areas")]
     return adr.Row(
-        ident=key,
         key=key,
         title=records.check_title(text[: records.TITLE_MAX]),
         state=state,
@@ -459,7 +458,7 @@ def upsert(
         except (FrontMatterError, records.RecordError) as exc:
             keep.add(key)
             skipped.append(f"{group[0].name} ({exc})")
-    origin = adr.Origin(source="git", match="external_id", origin=ORIGIN, where=ref)
+    origin = adr.Origin(source="git", origin=ORIGIN, where=ref)
     result = adr.upsert(
         tx, rows, scope=source.scope, origin=origin, at=at, session=session, keep=keep
     )

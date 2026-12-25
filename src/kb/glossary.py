@@ -240,7 +240,7 @@ def upsert(
     for term in glossary.terms:
         groups.setdefault(term.name, []).append(term)
     result = Result(count=len(groups), warnings=list(glossary.warnings))
-    origin = adr.Origin(source="git", match="external_id", origin=ORIGIN, where=where)
+    origin = adr.Origin(source="git", origin=ORIGIN, where=where)
     by_ident = {rec.external_id: rec for rec in synced(tx, scope)}
     keep: set[str] = set()
     rows: list[tuple[Term, list[str]]] = []
