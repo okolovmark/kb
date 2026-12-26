@@ -42,11 +42,18 @@ class FakeOdoo:
     url: str = ""
     users: dict[str, int] = field(default_factory=lambda: {"dev": 42})
     # task fields this Odoo does not have; by default project.decision.record is not installed
-    missing: set[str] = field(default_factory=lambda: {sync_odoo.DECISIONS_MARKER})
+    # and the Odoo is one before 17
+    missing: set[str] = field(
+        default_factory=lambda: {sync_odoo.DECISIONS_MARKER, "allocated_hours"}
+    )
     questions: list[dict[str, Any]] = field(default_factory=list)  # project.task.question rows
     # project.decision.record rows (with project_id and body_markdown), where it is installed
     decisions: list[dict[str, Any]] = field(default_factory=list)
     task_keys: dict[int, str] = field(default_factory=dict)  # tasks the user may read, by id
+    # project.project rows by id: name, and key where the Odoo has project keys
+    projects: dict[int, dict[str, Any]] = field(
+        default_factory=lambda: {5: {"name": "The shop", "key": "SHOP"}}
+    )
 
 
 def fake_server(state: FakeOdoo) -> Iterator[FakeOdoo]:
@@ -73,6 +80,10 @@ def fake_server(state: FakeOdoo) -> Iterator[FakeOdoo]:
                     assert method == "search_read" and kwargs == {"fields": ["id"], "limit": 1}
                     login = args[0][0][2]
                     result = [{"id": state.users[login]}] if login in state.users else []
+                elif model != "project.task.question" and (
+                    model != "project.task" or "context" in kwargs
+                ):
+                    result = decision_rows(state, model, method, args, kwargs)
                 elif method == "fields_get":
                     assert model == "project.task" and args == [sync_odoo.OPTIONAL_FIELDS]
                     assert kwargs == {"attributes": ["type"]}
@@ -86,8 +97,6 @@ def fake_server(state: FakeOdoo) -> Iterator[FakeOdoo]:
                         for n, q in enumerate(state.questions, 1)
                         if q["task_id"] in ids and q["state"] == "open"
                     ]
-                elif model == sync_odoo.DECISION_MODEL or "context" in kwargs:
-                    result = decision_rows(state, model, method, args, kwargs)
                 elif lacking := [f for f in kwargs["fields"] if f in state.missing]:
                     message = f"Invalid field {lacking[0]!r} on model 'project.task'"
                     error = {"message": "Odoo Server Error", "data": {"message": message}}
@@ -125,6 +134,21 @@ def fake_server(state: FakeOdoo) -> Iterator[FakeOdoo]:
         server.server_close()
 
 
+def project_rows(state: FakeOdoo, method: str, args: list[Any], kwargs: dict[str, Any]) -> Any:
+    """project.project: whether it has a key, and the project of an id the user may read."""
+    if method == "fields_get":
+        assert args == [["key"]]
+        keyed = any("key" in p for p in state.projects.values())
+        return {"key": {"type": "char"}} if keyed else {}
+    assert method == "search_read" and kwargs["context"] == {"active_test": False}
+    ((_f, _op, wanted),) = args[0]
+    return [
+        {"id": i, **{f: p[f] for f in kwargs["fields"]}}
+        for i, p in state.projects.items()
+        if i == wanted
+    ]
+
+
 DECISION_DEFAULTS: dict[str, Any] = {
     "task_ids": [],
     "amends_ids": [],
@@ -138,7 +162,10 @@ def decision_rows(
     state: FakeOdoo, model: str, method: str, args: list[Any], kwargs: dict[str, Any]
 ) -> list[dict[str, Any]]:
     """project.decision.record: the small fields of every record of the project, or the body
-    of some by id; project.task with a context: the keys of the tasks the user may read."""
+    of some by id; project.task with a context: the keys of the tasks the user may read;
+    project.project: its rows."""
+    if model == sync_odoo.PROJECT_MODEL:
+        return project_rows(state, method, args, kwargs)
     assert sync_odoo.DECISIONS_MARKER not in state.missing
     if model == "project.task":
         assert method == "search_read"
@@ -286,7 +313,7 @@ def odoo_tasks(kb_env, scope: str | None = None) -> dict[str, dict[str, Any]]:
 def assert_first_run(odoo: FakeOdoo, first) -> None:
     assert first.exit_code == 0, first.output
     assert first.output.strip() == "odoo: 3 open tasks, 3 new, 0 updated, 0 closed"
-    login, fields, search, questions = odoo.calls
+    login, fields, search, questions, project_fields, project = odoo.calls
     assert login["args"] == ["prod", "mark", "secret"]
     assert fields["args"][3:6] == ["project.task", "fields_get", [sync_odoo.OPTIONAL_FIELDS]]
     assert search["args"][3:5] == ["project.task", "search_read"]
@@ -308,6 +335,8 @@ def assert_first_run(odoo: FakeOdoo, first) -> None:
         "search_read",
         [[["task_id", "in", [101, 102, 103]], ["state", "=", "open"]]],
     ]
+    assert project_fields["args"][3:6] == ["project.project", "fields_get", [["key"]]]
+    assert project["args"][3:6] == ["project.project", "search_read", [[["id", "=", 5]]]]
 
 
 def test_first_run_creates_then_second_run_closes_and_updates(kb_env, odoo: FakeOdoo) -> None:
@@ -751,7 +780,7 @@ def test_assignee_login_resolves_the_uid_the_tasks_are_filtered_on(kb_env, odoo:
     result = runner.invoke(main, ["sync", "odoo"])
     assert result.exit_code == 0, result.output
     assert result.output.strip() == "odoo: 3 open tasks, 3 new, 0 updated, 0 closed"
-    login, users, _fields, search, _questions = odoo.calls
+    login, users, _fields, search, *_ = odoo.calls
     assert login["method"] == "login"
     assert users["args"][3:6] == ["res.users", "search_read", [[["login", "=", "dev"]]]]
     assert users["args"][6] == {"fields": ["id"], "limit": 1}
@@ -805,7 +834,7 @@ def test_untracked_list_is_capped_and_printed_only_when_it_changes(kb_env, odoo:
 
 def test_odoo_without_project_key_files_tasks_under_their_id(kb_env, odoo: FakeOdoo) -> None:
     # asking a keyless Odoo for "key" fails the whole search_read
-    odoo.missing = {"key", sync_odoo.DECISIONS_MARKER}
+    odoo.missing.add("key")
     configure(kb_env, odoo.url)
     result = CliRunner().invoke(main, ["sync", "odoo"])
     assert result.exit_code == 0, result.output
@@ -826,7 +855,8 @@ def test_an_odoo_without_the_agent_layer_syncs_as_before(kb_env, odoo: FakeOdoo)
     result = runner.invoke(main, ["sync", "odoo"])
     assert result.exit_code == 0, result.output
     assert result.output.strip() == "odoo: 3 open tasks, 3 new, 0 updated, 0 closed"
-    _login, _fields, search = odoo.calls  # no question rows asked for
+    _login, _fields, search, *project = odoo.calls  # no question rows asked for
+    assert [c["args"][3] for c in project] == ["project.project"] * 2
     assert search["args"][6] == {"fields": [*sync_odoo.TASK_FIELDS, "key"]}
     first = odoo_tasks(kb_env)["KIO-1700"]
     assert first["tags"] == []
@@ -1230,9 +1260,11 @@ def test_a_source_never_matches_closes_or_reports_another_ones_records(
     assert unchanged == wh_before
 
     # every task leaves work's Odoo: its three records close, wh's stay open
+    odoo.tasks = odoo.tasks[:1]
+    assert "2 closed" in runner.invoke(main, ["sync", "odoo"]).output
     odoo.tasks = []
     gone = runner.invoke(main, ["sync", "odoo"])
-    assert gone.output.splitlines() == ["odoo (work): 0 open tasks, 0 new, 0 updated, 3 closed"]
+    assert gone.output.splitlines() == ["odoo (work): 0 open tasks, 0 new, 0 updated, 1 closed"]
     assert all(t.get("done_at") is not None for t in odoo_tasks(kb_env, "proj").values())
     after = odoo_tasks(kb_env, "other")
     assert all("done_at" not in t for t in after.values())
@@ -1252,7 +1284,7 @@ def test_colliding_odoo_ids_of_two_servers_stay_apart(
     kb_env, odoo: FakeOdoo, warehouse: FakeOdoo
 ) -> None:
     """Both servers have a task 101 (and a keyless 103): each source keeps its own records."""
-    odoo.missing = {"key", sync_odoo.DECISIONS_MARKER}
+    odoo.missing.add("key")
     two_sources(kb_env, odoo.url, warehouse.url)
     runner = CliRunner()
     result = runner.invoke(main, ["sync", "odoo", "--all"])
@@ -1443,6 +1475,339 @@ def test_a_flat_odoo_table_syncs_as_before_and_takes_its_status_over(
     assert "Odoo" not in runner.invoke(main, ["today"]).output
 
 
+# --- another Odoo ------------------------------------------------------------------------
+
+
+def move(odoo: FakeOdoo, ids: dict[int, int], project: int) -> None:
+    """The same tasks and project in a new database: the keys stay, the ids do not."""
+    odoo.tasks = [{**t, "id": ids[t["id"]]} for t in odoo.tasks]
+    odoo.projects = {project: odoo.projects[5], 5: {"name": "Another", "key": "OTHER"}}
+
+
+def reconfigure(kb_env, **values: Any) -> None:
+    """Change keys of the one source in the config."""
+    lines = kb_env.config_file.read_text().splitlines()
+    for key, value in values.items():
+        at = max(n for n, line in enumerate(lines) if line.startswith(f"{key} = "))
+        lines[at] = f"{key} = {json.dumps(value)}"
+    kb_env.config_file.write_text("\n".join(lines) + "\n")
+
+
+def snapshot(kb_env) -> list[dict[str, Any]]:
+    """Every record with its events, to prove that a run wrote nothing."""
+    return [
+        *kb_env.sql("SELECT * FROM records ORDER BY id"),
+        *kb_env.sql("SELECT * FROM events ORDER BY id"),
+    ]
+
+
+def test_tasks_keep_their_records_when_a_new_database_renumbers_them(
+    kb_env, odoo: FakeOdoo
+) -> None:
+    """The key finds the record, never the id: the ids of the new database are the old ids of
+    other tasks. The link the sync wrote follows, the text below it stays."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    odoo.tasks = odoo.tasks[:2]
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    before = odoo_tasks(kb_env)
+    first, second = before["KIO-1700"], before["KIO-1701"]
+    assert runner.invoke(main, ["append", str(second["id"]), "my own line"]).exit_code == 0
+    # a record of the old database by its id, which now is the id of KIO-1700
+    legacy_task(kb_env, 251, "an old item", external_id="102")
+    move(odoo, {101: 102, 102: 101}, project=77)
+    reconfigure(kb_env, database="new", project_id=77)
+
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert refused.exit_code == 0 and refused.stdout == ""
+    assert "database was prod, is new" in refused.stderr and "project was" not in refused.stderr
+    result = runner.invoke(main, ["sync", "odoo", "--new-source"])
+    assert result.output.splitlines() == [
+        "odoo: 2 open tasks, 0 new, 2 updated, 0 closed",
+        "1 untracked odoo records (not in the result set): 251",
+    ]
+    after = odoo_tasks(kb_env)
+    assert (after["KIO-1700"]["id"], after["KIO-1701"]["id"]) == (first["id"], second["id"])
+    link = f"{odoo.url}/web#id={{}}&model=project.task&view_type=form"
+    assert after["KIO-1700"]["body"] == link.format(102)
+    kept = second["body"].replace("id=102", "id=101")
+    assert after["KIO-1701"]["body"].startswith(kept + "\n")
+    assert after["KIO-1701"]["body"].endswith("my own line")
+    assert after["KIO-1700"]["title"] == "KIO-1700 First task"
+    assert after["102"]["id"] == 251 and "synced_at" not in after["102"]
+    log = kb_json(runner, "log", str(first["id"]))["events"][0]
+    assert log["payload"] == {"changed": ["body"]}
+    again = runner.invoke(main, ["sync", "odoo"])  # the new source is the source now
+    assert again.output.strip() == "odoo: 2 open tasks, 0 new, 0 updated, 0 closed"
+
+
+def test_a_link_somebody_put_there_is_not_the_sync_s(kb_env, odoo: FakeOdoo) -> None:
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    other = f"{odoo.url}/web#id=9&model=project.task&view_type=form"
+    mine = kb_json(runner, "add", "See the other one", "--body", other, "--tag", "demo")["id"]
+    assert runner.invoke(main, ["promote", str(mine), "KIO-1700"]).exit_code == 0
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    assert odoo_tasks(kb_env)["KIO-1700"]["body"] == other
+    theirs = odoo_tasks(kb_env)["KIO-1701"]["id"]
+    assert runner.invoke(main, ["edit", str(theirs), "--body", f"see {other}"]).exit_code == 0
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    assert odoo_tasks(kb_env)["KIO-1701"]["body"] == f"see {other}"
+
+
+@pytest.mark.parametrize(
+    ("project_id", "said"),
+    [
+        (5, "project was SHOP, is OTHER"),
+        (6, "project_id 6 names no project this user may read"),
+    ],
+    ids=["another project has the id", "no project has it"],
+)
+def test_an_old_project_id_in_a_new_database_changes_nothing(
+    kb_env, odoo_adr: FakeOdoo, project_id: int, said: str
+) -> None:
+    """The project's key says that the id names another project now: refused, whatever the answer
+    holds, and the failure is said. A dry run shows what taking it would do."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    before, good = snapshot(kb_env), meta(kb_env)
+    move(odoo_adr, {101: 11, 102: 12, 103: 13}, project=77)
+    odoo_adr.tasks, odoo_adr.decisions = [], []
+    reconfigure(kb_env, project_id=project_id)
+
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert refused.exit_code == 0 and refused.stdout == ""
+    for part in (said, "none of the 3 open tasks", "none of the 3 decision records"):
+        assert part in refused.stderr
+    assert snapshot(kb_env) == before
+    now = meta(kb_env)
+    assert now["ok"] is False and said in now["error"]
+    assert (now["ok_at"], now["project"]) == (good["ok_at"], "SHOP")
+    assert now["count"] == 3  # what kb holds, not what the refused answer had
+    assert "sync failed" in runner.invoke(main, ["today"]).output
+
+    dry = runner.invoke(main, ["sync", "odoo", "--dry-run"]).output.splitlines()
+    assert dry[:2] == ["dry run: nothing written", f"a sync refuses this answer: {said}"]
+    assert "odoo: 0 open tasks, 0 new, 0 updated, 3 closed" in dry
+    data = kb_json(runner, "sync", "odoo", "--dry-run")
+    assert data["doubts"][0] == said and len(data["closed"]) == 3
+    assert snapshot(kb_env) == before
+    taken = runner.invoke(main, ["sync", "odoo", "--new-source"])
+    assert "3 closed" in taken.output and meta(kb_env)["ok"] is True
+
+
+def test_an_empty_answer_closes_the_last_task_but_never_several(kb_env, odoo: FakeOdoo) -> None:
+    """The same project, and none of my tasks: my last one may have been closed, three at once
+    were not (lost rights). An answer with a task in it says that the source still speaks."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    tasks, odoo.tasks = odoo.tasks, []
+    before = snapshot(kb_env)
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert "it has none of the 3 open tasks" in refused.stderr and refused.stdout == ""
+    assert snapshot(kb_env) == before
+    odoo.tasks = [{**tasks[0], "id": 104, "key": "KIO-1704"}]
+    assert "1 new, 0 updated, 3 closed" in runner.invoke(main, ["sync", "odoo"]).output
+    odoo.tasks = []
+    last = runner.invoke(main, ["sync", "odoo"])
+    assert last.output.strip() == "odoo: 0 open tasks, 0 new, 0 updated, 1 closed"
+
+
+def test_the_tasks_of_another_user_are_not_taken_for_mine(kb_env, odoo: FakeOdoo) -> None:
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    odoo.tasks = [{**odoo.tasks[0], "id": 104, "key": "KIO-1704"}]
+    reconfigure(kb_env, assignee_login="dev")
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert "it has none of the 3 open tasks" in refused.stderr
+
+
+def test_all_tasks_may_be_closed_when_the_decision_records_are_there(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    odoo_adr.tasks = []
+    result = runner.invoke(main, ["sync", "odoo"])
+    assert result.output.splitlines()[0] == "odoo: 0 open tasks, 0 new, 0 updated, 3 closed"
+
+
+def test_one_task_stays_open_when_its_project_cannot_be_read(kb_env, odoo: FakeOdoo) -> None:
+    """One task alone may be closed, but not by an answer without a project; and an answer
+    without a project is right when my tasks are in it (a private project)."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    odoo.tasks = odoo.tasks[:1]
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    odoo.projects = {}
+    assert "0 closed" in runner.invoke(main, ["sync", "odoo"]).output
+    assert meta(kb_env)["project"] == "SHOP"
+    odoo.tasks = []
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert "project_id 5 names no project this user may read" in refused.stderr
+    assert "done_at" not in odoo_tasks(kb_env)["KIO-1700"]
+
+
+def test_a_project_without_a_key_is_known_by_its_name(kb_env, odoo: FakeOdoo) -> None:
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    odoo.projects = {}  # a private project: its tasks are mine, the project I may not read
+    assert "3 new" in runner.invoke(main, ["sync", "odoo"]).output
+    assert "project" not in meta(kb_env)
+    odoo.projects = {5: {"name": "The shop"}}
+    assert "0 closed" in runner.invoke(main, ["sync", "odoo"]).output
+    assert meta(kb_env)["project"] == "The shop"
+    odoo.projects = {5: {"name": "The yard"}}
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert "project was The shop, is The yard" in refused.stderr
+
+
+def test_tasks_filed_under_their_id_keep_their_records_when_the_odoo_gets_keys(
+    kb_env, odoo: FakeOdoo
+) -> None:
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    odoo.missing.add("key")
+    odoo.projects = {5: {"name": "The shop"}}
+    odoo.tasks = odoo.tasks[:2]
+    assert "2 new" in runner.invoke(main, ["sync", "odoo"]).output
+    before = odoo_tasks(kb_env)
+    odoo.missing.discard("key")
+    odoo.projects = {5: {"name": "The shop", "key": "SHOP"}}
+    result = runner.invoke(main, ["sync", "odoo"])
+    assert result.output.strip() == "odoo: 2 open tasks, 0 new, 2 updated, 0 closed"
+    after = odoo_tasks(kb_env)
+    assert after["KIO-1700"]["id"] == before["101"]["id"]
+    assert (meta(kb_env)["project"], meta(kb_env).get("ids_since")) == ("SHOP", None)
+
+
+def test_new_ids_behind_the_same_url_and_database_name_are_noticed(kb_env, odoo: FakeOdoo) -> None:
+    """Nothing but the ids says that the database is new: a record filed under an id of the old
+    one is not the task that has the id now, nor is one promoted then; one promoted since is."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    before = odoo_tasks(kb_env)
+    legacy_task(kb_env, 251, "an old item", external_id="900")
+    # KIO-1700 has the id of the keyless task, KIO-1701 the one of the old item
+    move(odoo, {101: 103, 102: 900, 103: 102}, project=77)
+    reconfigure(kb_env, project_id=77)
+    result = runner.invoke(main, ["sync", "odoo"])
+    assert result.output.splitlines() == [
+        "odoo: 3 open tasks, 1 new, 2 updated, 1 closed",
+        "1 untracked odoo records (not in the result set): 251",
+    ]
+    after = odoo_tasks(kb_env)
+    for key in ("KIO-1700", "KIO-1701"):
+        assert after[key]["id"] == before[key]["id"]
+    assert after["103"]["title"] == "103 Keyless task" and after["103"]["done_at"] is not None
+    assert after["102"]["title"] == "102 Keyless task"
+    moved_at = meta(kb_env)["ids_since"]
+    odoo.tasks.append({**odoo.tasks[0], "id": 555, "key": "KIO-1704", "name": "Mine"})
+    mine = kb_json(runner, "add", "Mine", "--tag", "demo")["id"]
+    assert runner.invoke(main, ["promote", str(mine), "555"]).exit_code == 0
+    assert "0 new" in runner.invoke(main, ["sync", "odoo"]).output
+    assert odoo_tasks(kb_env)["KIO-1704"]["id"] == mine
+    assert meta(kb_env)["ids_since"] == moved_at
+
+
+def test_another_url_of_the_same_database_moves_no_id(kb_env, odoo: FakeOdoo) -> None:
+    """Refused, as the url says another Odoo; taken, the ids are the ones of before."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    url = odoo.url.replace("127.0.0.1", "localhost")
+    reconfigure(kb_env, url=url + "/")
+    assert f"url was {odoo.url}, is {url}" in runner.invoke(main, ["sync", "odoo"]).stderr
+    taken = runner.invoke(main, ["sync", "odoo", "--new-source"])
+    assert taken.output.strip() == "odoo: 3 open tasks, 0 new, 3 updated, 0 closed"
+    assert odoo_tasks(kb_env)["KIO-1700"]["body"].startswith(f"{url}/web#id=101&")
+    assert "ids_since" not in meta(kb_env)
+
+
+def test_a_source_under_another_name_is_compared_with_the_one_before(
+    kb_env, odoo: FakeOdoo
+) -> None:
+    auth = configure(kb_env, odoo.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    odoo.tasks = odoo.tasks[:1]
+    write_sources(kb_env, source_table("newer", odoo.url, auth).replace('"prod"', '"staging"'))
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert "database was prod, is staging" in refused.stderr
+    assert runner.invoke(main, ["sync", "odoo", "--new-source"]).exit_code == 0
+    # under its first name again: compared with the last sync, not with its own older status
+    write_sources(kb_env, source_table(SOURCE, odoo.url, auth).replace('"prod"', '"staging"'))
+    again = runner.invoke(main, ["sync", "odoo"])
+    assert again.stderr == "" and "0 closed" in again.output
+
+
+@pytest.mark.parametrize("project_id", [0, 5])
+def test_a_project_that_was_not_known_does_not_vouch_for_an_answer(
+    kb_env, odoo: FakeOdoo, project_id: int
+) -> None:
+    """No project was set, or it could not be read; now the id names one, with a task of mine."""
+    configure(kb_env, odoo.url)
+    reconfigure(kb_env, project_id=project_id)
+    odoo.projects = {}
+    runner = CliRunner()
+    assert "3 new" in runner.invoke(main, ["sync", "odoo"]).output
+    odoo.projects = {5: {"name": "Another", "key": "OTHER"}}
+    odoo.tasks = [{**odoo.tasks[0], "id": 900, "key": "OTHER-1"}]
+    reconfigure(kb_env, project_id=5)
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert "it has none of the 3 open tasks" in refused.stderr and refused.stdout == ""
+
+
+def test_a_record_promoted_to_another_task_says_nothing_about_the_ids(
+    kb_env, odoo: FakeOdoo
+) -> None:
+    """Its link is still the one of the task it had: no sign of a new database."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    first, second = odoo.tasks[:2]
+    odoo.tasks = [first]
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    tied = odoo_tasks(kb_env)["KIO-1700"]["id"]
+    mine = kb_json(runner, "add", "Mine", "--tag", "demo")["id"]
+    assert runner.invoke(main, ["promote", str(mine), "555"]).exit_code == 0
+    assert runner.invoke(main, ["promote", str(tied), "KIO-1701"]).exit_code == 0
+    odoo.tasks = [second, {**first, "id": 555, "key": "KIO-1704", "name": "Mine"}]
+    assert "0 new" in runner.invoke(main, ["sync", "odoo"]).output
+    assert odoo_tasks(kb_env)["KIO-1704"]["id"] == mine
+    # an older kb left the old link there after its sync, too
+    old = f"{odoo.url}/web#id=101&model=project.task&view_type=form"
+    kb_env.sql(f"UPDATE records SET body = '{old}' WHERE id = {tied}")
+    assert "0 new, 1 updated, 0 closed" in runner.invoke(main, ["sync", "odoo"]).output
+    assert meta(kb_env).get("ids_since") is None
+
+
+def test_a_source_without_a_project_and_new_source_for_all(kb_env, odoo: FakeOdoo) -> None:
+    configure(kb_env, odoo.url)
+    reconfigure(kb_env, project_id=0)
+    runner = CliRunner()
+    assert "3 new" in runner.invoke(main, ["sync", "odoo"]).output
+    assert not [c for c in odoo.calls if c["args"][3:4] == ["project.project"]]
+    assert "0 closed" in runner.invoke(main, ["sync", "odoo", "--new-source"]).output
+    assert runner.invoke(main, ["sync", "odoo", "--all", "--new-source"]).exit_code == 2
+
+
+def test_the_estimate_is_the_field_the_odoo_has(kb_env, odoo: FakeOdoo) -> None:
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    odoo.tasks[0]["planned_hours"] = 3.0
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    assert odoo_tasks(kb_env)["KIO-1700"]["estimate"] == 3.0
+    odoo.missing = {sync_odoo.DECISIONS_MARKER, "planned_hours"}  # from 17
+    odoo.tasks[0]["allocated_hours"] = 5.0
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    assert odoo_tasks(kb_env)["KIO-1700"]["estimate"] == 5.0
+
+
 # --- decision records (project.decision.record) -------------------------------------------
 
 DECISIONS = [
@@ -1514,7 +1879,7 @@ def odoo_adr() -> Iterator[FakeOdoo]:
     yield from fake_server(
         FakeOdoo(
             tasks=[dict(t) for t in TASKS],
-            missing=set(),
+            missing={"planned_hours"},
             decisions=[dict(d) for d in DECISIONS],
             task_keys={101: "KIO-1700"},  # 555: a task the user may not read
         )
@@ -1693,6 +2058,122 @@ def test_superseded_is_archived_under_its_replacement_and_retired_is_archived(
     assert found["SHOP-ADR-1"]["archived_at"] is not None
     assert found["SHOP-ADR-1"]["notes"][-1] == "gone from Odoo"
     assert ("SHOP-ADR-6", "SHOP-ADR-2", "odoo-sync") in edges(kb_env, "SUPERSEDES")
+
+
+def test_decision_records_keep_theirs_when_a_new_database_renumbers_them(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    """Each id is the old id of another record, with the same write_date: the text follows the
+    key, nothing is made again or archived."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    before = decisions(kb_env)
+    moved = {1: 2, 2: 1, 3: 4, 4: 3, 5: 6, 6: 5}
+    odoo_adr.decisions = [
+        {
+            **d,
+            "id": moved[d["id"]],
+            "write_date": "2026-09-13 08:00:00",
+            "amends_ids": [moved[i] for i in d.get("amends_ids", [])],
+            "superseded_by_id": [3, "SHOP-ADR-4 New way"] if d["id"] == 3 else False,
+        }
+        for d in DECISIONS
+    ]
+    odoo_adr.calls.clear()
+    result = runner.invoke(main, ["sync", "odoo"])
+    assert result.output.splitlines()[1] == "odoo: 5 decision records, 0 new, 0 updated, 0 archived"
+    after = decisions(kb_env)
+    for key, rec in before.items():
+        assert {k: v for k, v in after[key].items() if not k.startswith("odoo_")} == {
+            k: v for k, v in rec.items() if not k.startswith("odoo_")
+        }
+        assert after[key]["odoo_id"] == str(moved[int(rec["odoo_id"])])
+    odoo_adr.calls.clear()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    assert decision_calls(odoo_adr) == [(sync_odoo.DECISION_MODEL, "search_read")]  # no bodies
+
+
+def test_a_decision_record_with_a_new_key_keeps_its_record(kb_env, odoo_adr: FakeOdoo) -> None:
+    """The same id and the same name: only the key changed. With another name it is another
+    record."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    before = decisions(kb_env)
+    odoo_adr.projects = {5: {"name": "The shop", "key": "STORE"}}
+    for row in odoo_adr.decisions:
+        row["key"] = row["key"].replace("SHOP", "STORE")
+    odoo_adr.decisions[1]["name"] = "Something else"
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert "project was SHOP, is STORE" in refused.stderr
+    assert "decision records" not in refused.stderr
+    assert runner.invoke(main, ["sync", "odoo", "--new-source"]).exit_code == 0
+    after = decisions(kb_env)
+    assert after["STORE-ADR-1"]["id"] == before["SHOP-ADR-1"]["id"]
+    assert after["STORE-ADR-1"]["title"] == "STORE-ADR-1 Draft idea"
+    assert "SHOP-ADR-1" not in after
+    assert after["STORE-ADR-2"]["id"] != before["SHOP-ADR-2"]["id"]
+    assert after["SHOP-ADR-2"]["archived_at"] is not None
+
+
+def test_a_new_key_is_found_where_an_older_kb_changed_the_title_alone(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    before = decisions(kb_env)["SHOP-ADR-1"]["id"]
+    kb_env.sql(
+        "UPDATE records SET title = 'STORE-ADR-1 Draft idea' WHERE external_id = 'SHOP-ADR-1'"
+    )
+    odoo_adr.decisions[0]["key"] = "STORE-ADR-1"
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    assert decisions(kb_env)["STORE-ADR-1"]["id"] == before
+
+
+def test_a_key_that_changes_back_leaves_one_live_decision_record(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    row = odoo_adr.decisions[0]
+    row.update(key="SHOP-ADR-9", name="Better idea")
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    row["key"] = "SHOP-ADR-1"
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    live = {key for key, rec in decisions(kb_env).items() if not rec.get("archived_at")}
+    assert "SHOP-ADR-1" in live and "SHOP-ADR-9" not in live
+
+
+def test_ids_that_just_moved_vouch_for_nothing(kb_env, odoo_adr: FakeOdoo) -> None:
+    """Every decision record is there under its key and a new id: the database of before in a new
+    place, where my tasks are not mine yet. They are not closed."""
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    tasks = odoo_adr.tasks
+    for row in odoo_adr.decisions:
+        row.update(id=row["id"] + 50, amends_ids=[], superseded_by_id=False)
+    odoo_adr.tasks = []
+    refused = runner.invoke(main, ["sync", "odoo"])
+    assert "it has none of the 3 open tasks" in refused.stderr and refused.stdout == ""
+    odoo_adr.tasks = tasks
+    assert "0 closed" in runner.invoke(main, ["sync", "odoo"]).output
+
+
+def test_decision_records_numbered_the_same_do_not_hide_that_the_tasks_moved(
+    kb_env, odoo_adr: FakeOdoo
+) -> None:
+    configure(kb_env, odoo_adr.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    legacy_task(kb_env, 251, "an old item", external_id="900")
+    odoo_adr.tasks = [{**row, "id": 900 + i} for i, row in enumerate(odoo_adr.tasks[:2])]
+    result = runner.invoke(main, ["sync", "odoo"])
+    assert "1 untracked odoo records (not in the result set): 251" in result.output
+    assert meta(kb_env)["ids_since"] is not None
 
 
 def test_an_odoo_without_decision_records_syncs_tasks_as_before(kb_env, odoo: FakeOdoo) -> None:

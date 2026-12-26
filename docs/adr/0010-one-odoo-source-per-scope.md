@@ -9,7 +9,9 @@ areas: [kb]
 Date: 2026-12-03
 Status: accepted; amends [0005](0005-records-events-and-links-in-the-graph.md); amended by
 [0011](0011-kb-holds-every-decision-record.md) (the Odoo source brings its project's decision
-records too, and git sources are bound to a scope the same way)
+records too, and git sources are bound to a scope the same way) and by
+[0019](0019-a-sync-refuses-another-odoos-answer.md) (a source remembers its Odoo and project, and
+refuses the answer of another)
 
 ## Context
 

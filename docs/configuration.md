@@ -287,8 +287,8 @@ tasks).
 Every Odoo gives `id`, `name`, `stage_id`, `date_assign`, `date_deadline` and `create_date`. The
 optional fields are read only where `fields_get` lists them, since a `search_read` naming a field
 the model lacks fails as a whole; an Odoo without them syncs as before. `parent_id`,
-`depend_on_ids` and `planned_hours` are fields of the core project app (Odoo 16), so any Odoo
-brings links and estimates; the rest come with OCA project_key and an AI-driven project module:
+`depend_on_ids` and the hours (`allocated_hours` from Odoo 17, `planned_hours` before) are fields
+of the core project app, so any Odoo brings links and estimates; the rest come with OCA project_key and an AI-driven project module:
 
 | Odoo field | On the kb record |
 | --- | --- |
@@ -297,7 +297,7 @@ brings links and estimates; the rest come with OCA project_key and an AI-driven 
 | `task_type` | `bug` and `feature` become the type tags of the same name; the other types have none |
 | `parent_id` | `PART_OF` from the task to its parent |
 | `depend_on_ids` (blocked by) | `BLOCKS` from each blocker to the task |
-| `planned_hours` | `estimate`, hours; none at 0 |
+| `allocated_hours`, else `planned_hours` | `estimate`, hours; none at 0 |
 | `brief` (a computed Markdown text) | `brief`, shown by `kb show` and searched by `kb search` |
 | `question_ids` (presence only) | `open_questions`: the task's question rows in state `open` |
 
@@ -306,7 +306,7 @@ the Odoo has decision records, and the sync reads them too, every one of the sou
 whoever wrote it (every project's at `project_id = 0`): a `search_read` of
 `project.decision.record` for `key`, `name`, `state`, `date_accepted`, `task_ids`,
 `module_names`, `superseded_by_id`, `amends_ids` and `write_date`, then a `read` of
-`body_markdown` for the records whose `write_date` differs from the one kb stored, and a
+`body_markdown` for the records whose id or `write_date` differs from the one kb stored, and a
 `search_read` of `project.task` for the keys of their tasks (with `active_test` off; a task the
 user may not read keeps its id). An Odoo without the model syncs its tasks as before and says
 nothing more. The decision records get a line of their own,
@@ -314,7 +314,7 @@ nothing more. The decision records get a line of their own,
 
 | Odoo field | On the `adr` record |
 | --- | --- |
-| `key`, `name` | `external_id` and the title `<key> <name>` |
+| `key`, `name` | `external_id`, what the record is matched by, and the title `<key> <name>` |
 | `state` | `state`; superseded and retired are archived, draft and accepted live |
 | `date_accepted` | `accepted_on` |
 | `body_markdown` | the body, refreshed whenever Odoo's changes |
@@ -331,6 +331,41 @@ would do, record by record: `new <title>: <what it arrives with>`, `[id] <key>: 
 `[id] <key>: closed in Odoo` (`dry_run: true` and `changes` under `--json`). It writes nothing, a
 failure included.
 
+### Another Odoo behind a source
+
+A sync closes the tasks its answer leaves out, so an answer of the wrong Odoo or project would
+close them all. The status record of a source keeps where its records came from: `url`,
+`database`, `project` (with `project_id` set: the project's `key`, else its name) and the user
+whose tasks they are. A sync refuses an answer, writes nothing but the failure, and says why, when:
+
+- the url, the database or the project is not what it was;
+- it has none of the live decision records kb holds, or none of the open tasks (from two on: the
+  last one may well be closed). Open tasks that are all gone are taken when a decision record kb
+  holds is in the answer, or when the source and the user are those of before and the answer has
+  other tasks in it, but not when the ids have just become those of another database;
+- the project of `project_id` cannot be read and the answer is empty, also for one task.
+
+```text
+kb sync odoo: refused, this looks like another Odoo or project: project was SHOP, is OTHER. …
+```
+
+A move to a new database, or a project renamed that has no key, is a change you mean:
+
+```sh
+kb sync odoo --dry-run      # the reasons, then what taking the answer would do, record by record
+kb sync odoo --new-source   # take it; from here on it is the source the next syncs compare with
+```
+
+While a sync is refused, tie a record to a task by its key (`kb promote <id> SHOP-12`), not by a
+bare id: which database that id belongs to is only known once the answer is taken.
+
+Tasks and decision records are matched by their key, so they keep their kb records when a new
+database gives them other ids. A sync sees that the ids are new ones by the records it finds by
+their key: a record filed under a bare id of the old database is then matched to no task and stays
+untracked. An Odoo without project keys has nothing but the ids: after a move that changes them,
+the dry run shows one task taking another's record.
+Reasoning: [adr/0019](adr/0019-a-sync-refuses-another-odoos-answer.md).
+
 A source owns the Tasks with `source = odoo` in its scope and no others: what one sync matches,
 closes and reports below stays inside its scope, so two sources never touch each other's records,
 even where their servers hand out the same numeric id. A record moved to another scope leaves its
@@ -339,10 +374,10 @@ source behind.
 A row matches every existing Task with `source = odoo` in the source's scope whose `external_id`
 is its `key` or its numeric id (a migrated `[odoo:NNN]` item; several items may point at one
 ticket); each gets the update and its `external_id` normalised to the key. A new row becomes a Task
-in the source's scope: title `<key> <name>` (cut to 120 chars), body = the form URL (written once,
-never again), `stage`, `soft` schedule with `due = date_deadline` when set (else `age`),
-`anchor = date_assign` (fallback `create_date`, both read as UTC and turned into a kb-timezone
-date), `days = work`. On later runs only `sched`, `due`, `anchor`, `stage`, the tags from modules
+in the source's scope: title `<key> <name>` (cut to 120 chars), body = the form URL (written once;
+later only that first line changes, when the task's id or the source's `url` does), `stage`, `soft`
+schedule with `due = date_deadline` when set (else `age`), `anchor = date_assign` (fallback
+`create_date`, both read as UTC and turned into a kb-timezone date), `days = work`. On later runs only `sched`, `due`, `anchor`, `stage`, the tags from modules
 and type, `brief`, `estimate` and `open_questions` are refreshed, and the title only on records the
 sync itself created (`origin = odoo-sync`) and nobody edited: a migrated, promoted, hand-added or
 edited record keeps its title forever, and its body is the user's (the brief lives beside it).
@@ -368,7 +403,8 @@ in the Meta node). A row the mapping rejects (no dates) is skipped and named in 
 records stay as they are, neither refreshed nor closed.
 
 Each source's outcome lands in its own `(:Meta {name: "odoo_sync:<name>"})`: `at`, `ok`, `error`,
-`count` (kept from the last good run when the failure came before any row was fetched), `ok_at`
+`count` (kept from the last good run when the failure came before any row was fetched), `url`,
+`database` and `project` ([another Odoo](#another-odoo-behind-a-source)), `ok_at`
 (the last successful run, which a failure keeps: the time of the copy kb holds), and from a
 successful run `decision_model` (whether the Odoo has `project.decision.record`) and `decisions`
 (how many records of the project it gave; absent without the model). A failure prints one line on

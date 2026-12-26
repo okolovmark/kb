@@ -6,6 +6,11 @@ areas: [kb]
 ---
 # 0011 kb holds every decision record
 
+Date: 2026-12-10
+Status: accepted; amends [0005](0005-records-events-and-links-in-the-graph.md) and
+[0010](0010-one-odoo-source-per-scope.md); amended by
+[0019](0019-a-sync-refuses-another-odoos-answer.md) (a record is matched by its key in every mode)
+
 ## Context
 
 Decision records lived as Markdown files in each repository's `docs/adr`, numbered by hand. Two

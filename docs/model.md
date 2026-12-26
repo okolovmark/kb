@@ -279,7 +279,8 @@ places, and kb holds a copy of every one, so they are read the same way: `kb sea
 Its own properties: `external_id`, the key `<prefix>-ADR-<n>` (the title is `<key> <title>`),
 `state`, `accepted_on` (the day it was accepted), `task_keys` (the keys of its tasks),
 `synced_tags` (the area tags a sync gave it, the only ones it takes away again), and on an Odoo
-copy `odoo_id` and `odoo_write_date` (what the sync matches it by and reads its body again on).
+copy `odoo_id` and `odoo_write_date` (when either moves, the sync reads the body again). A sync
+matches a record by its key, and by its Odoo id when the key alone changed.
 A replacement `SUPERSEDES` what it replaces; an amendment is `RELATED` to what it amends.
 
 | State | In kb |

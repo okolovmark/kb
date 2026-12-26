@@ -39,8 +39,7 @@ class Row:
     record's ``write_date`` moved), so the stored ones stay.
     """
 
-    ident: str  # what the record is matched by: its Odoo id, its key in git
-    key: str
+    key: str  # what the record is matched by
     title: str  # <key> <name>, cut to the record limit
     state: str
     accepted_on: dt.date | None = None
@@ -50,6 +49,7 @@ class Row:
     supersedes: list[str] = field(default_factory=list)  # keys of the records it replaces
     amends: list[str] = field(default_factory=list)  # keys of the records it amends
     extra: dict[str, Any] = field(default_factory=dict)  # bookkeeping: odoo_id, odoo_write_date
+    was: str | None = None  # the key its record in kb still has, when the source changed it
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,6 @@ class Origin:
     """Where one sync's decision records come from."""
 
     source: str  # odoo | git, the records' source
-    match: str  # the property a row's ident is matched on: odoo_id | external_id
     origin: str  # the mark on the records and the edges the sync owns
     where: str  # how a note names the truth: Odoo, origin/main
 
@@ -165,8 +164,9 @@ def upsert(
     session: str | None,
     keep: set[str] | frozenset[str] = frozenset(),
 ) -> Result:
-    """Create, refresh and archive the decision records of one source in one scope; *keep*
-    names what the source still holds although no row maps it (a row it skipped).
+    """Create, refresh and archive the decision records of one source in one scope, matched by
+    their key (or the one a row says it had); *keep* holds the keys the source still has
+    although no row maps them (a row it skipped).
 
     The source is the truth, so a matched record follows it in everything it says: title, body,
     state, the day accepted, the tasks and the area tags the sync gave (``synced_tags``; a tag
@@ -176,14 +176,14 @@ def upsert(
     with the sync's origin. An unchanged record is not written at all.
     """
     existing = synced(tx, scope, origin.source)
-    by_ident = {str(getattr(rec, origin.match)): rec for rec in existing}
+    gone = {rec.external_id or "": rec for rec in existing}
     result = Result(count=len(rows))
     by_key: dict[str, records.Record] = {}
     plans: dict[int, tuple[records.Record, Row, dict[str, Any]]] = {}
     created: dict[int, Change] = {}
     notes: dict[int, list[str]] = {}
     for row in rows:
-        current = by_ident.pop(row.ident, None)
+        current = gone.pop(row.key, None) or gone.pop(row.was or "", None)
         if current is None:
             rec = _create(tx, row, scope=scope, origin=origin, at=at, session=session)
             result.created.append(rec.id)
@@ -209,14 +209,14 @@ def upsert(
             session=session,
             result=result,
         )
-    for ident, rec in by_ident.items():  # gone from the source
-        if rec.archived_at is not None or ident in keep:
+    for key, rec in gone.items():
+        if rec.archived_at is not None or key in keep:
             continue
         note = f"gone from {origin.where}"
         records.add_event(tx, rec.id, "archived", at, note=note, session=session)
         records.touch(tx, rec.id, at, archived_at=at, synced_at=at)
         result.archived.append(rec.id)
-        result.changes.append(Change(rec.id, rec.external_id or "", rec.title, "archived", [note]))
+        result.changes.append(Change(rec.id, key, rec.title, "archived", [note]))
     return result
 
 
@@ -261,6 +261,8 @@ def _create(
 def _changes(current: records.Record, row: Row, at: dt.datetime) -> dict[str, Any]:
     """What *row* changes on *current*: the shown fields and the bookkeeping."""
     changed: dict[str, Any] = {}
+    if current.external_id != row.key:
+        changed["external_id"] = row.key
     if current.title != row.title:
         changed["title"] = row.title
     if row.body is not None and current.body != row.body:
