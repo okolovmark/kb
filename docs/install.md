@@ -112,7 +112,7 @@ claude-plugin`.
 `kb status` prints the server (in local mode the socket directory) and whether it answers, your
 database and role, the schema, the counter, the records, the team (every kb database you may read,
 yours included; `- (local mode: no team)` on your own machine), PostgreSQL's
-version and kb's own, `1.1.0 (d37ecb6)`: the commit the installed build comes from
+version and kb's own, `1.2.0 (d37ecb6)`: the commit the installed build comes from
 (`--version` prints the same, `kb_rev` under `--json`). It exits 1 when the server cannot be
 reached or the schema is missing or older than this kb (run `kb-setup`).
 
