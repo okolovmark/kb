@@ -69,6 +69,11 @@ DECISION_BODY = ["body_markdown"]
 # task types with a kb type tag of the same meaning; the others have none
 TYPE_TAGS = {"bug": "bug", "feature": "feature"}
 RECORD_REF = re.compile(r"\[(\d+)\]")
+# read of a task no row of the answer names: what tells whether the answer is another Odoo's and
+# what closing the task takes
+UNNAMED_COLUMNS = (
+    "id, kind, scope, title, body, external_id, created_at, synced_at, done_at, archived_at, origin"
+)
 # the first line of a body the sync wrote
 TASK_LINK = re.compile(r"https?://\S+/web#id=(\d+)&model=project\.task&view_type=form")
 
@@ -115,6 +120,17 @@ class Fetched:
     tasks: list[dict[str, Any]]
     decisions: list[dict[str, Any]] | None = None
     project: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Held:
+    """What kb has of a source's scope, read once for a whole sync (:func:`read_held`)."""
+
+    tasks: list[records.Record]  # every one; whole only where a row of the answer names it
+    history: dict[int, list[records.Event]]  # of the tasks a row names, newest first
+    promoted: set[int]  # the tasks tied to an Odoo task by hand
+    decisions: list[records.Record]
+    came_from: dict[str, Any]  # what the last sync kept of its source (:func:`_came_from`)
 
 
 @dataclass(frozen=True)
@@ -545,11 +561,32 @@ def fetch_decisions(
 def known_decisions(tx: Tx, scope: str) -> dict[str, tuple[str | None, str | None]]:
     """``{key: (Odoo id, write_date) stored}`` of the decision records an Odoo source holds in
     *scope*."""
-    return {
-        rec.external_id: (rec.odoo_id, rec.odoo_write_date)
-        for rec in adr.synced(tx, scope, "odoo")
-        if rec.external_id is not None
-    }
+    rows = tx.all(
+        "SELECT external_id, odoo_id, odoo_write_date FROM records WHERE kind = 'adr' "
+        "AND source = 'odoo' AND scope = %(scope)s AND external_id IS NOT NULL",
+        {"scope": scope},
+    )
+    return {row["external_id"]: (row["odoo_id"], row["odoo_write_date"]) for row in rows}
+
+
+def read_held(tx: Tx, name: str, scope: str, fetched: Fetched) -> Held:
+    """What kb has in *scope* to hold an answer against. A scope keeps every task it ever
+    closed, and the database may be behind a slow network: the brief and the events, the long
+    parts, are read for the tasks a row names only, by its key or its id."""
+    names = {str(row[col]) for row in fetched.tasks for col in ("key", "id") if row.get(col)}
+    tasks = _odoo_tasks(tx, scope, names)
+    promoted = tx.all(
+        "SELECT DISTINCT record_id FROM events WHERE kind = 'promoted' "
+        "AND record_id = ANY(%(ids)s::int[])",
+        {"ids": [r.id for r in tasks]},
+    )
+    return Held(
+        tasks,
+        records.events_for(tx, [r.id for r in tasks if r.external_id in names]),
+        {row["record_id"] for row in promoted},
+        adr.synced(tx, scope, "odoo"),
+        _came_from(tx, name, scope),
+    )
 
 
 def _came_from(tx: Tx, name: str, scope: str) -> dict[str, Any]:
@@ -563,7 +600,7 @@ def _came_from(tx: Tx, name: str, scope: str) -> dict[str, Any]:
     return (records.get_meta(tx, row["name"]) if row else None) or {}
 
 
-def compare(tx: Tx, name: str, source: OdooSource, fetched: Fetched, at: dt.datetime) -> Comparison:
+def compare(source: OdooSource, fetched: Fetched, held: Held, at: dt.datetime) -> Comparison:
     """Hold an answer against the records of the scope before anything is written: taking the
     answer of another Odoo or project would close every task and archive every decision record.
 
@@ -576,17 +613,17 @@ def compare(tx: Tx, name: str, source: OdooSource, fetched: Fetched, at: dt.date
 
     ``ids_since`` is when the database behind the source became another one, so that an id kb
     stored before it names something else now: see :func:`_ids_moved`."""
-    before = _came_from(tx, name, source.scope)
+    before = held.came_from
     url, user = source.url.rstrip("/"), source.assignee_login or source.username
     found = [
         f"{part} was {before[part]}, is {now or '-'}"
         for part, now in (("url", url), ("database", source.database))
         if before.get(part) and before[part] != now
     ]
-    tasks = [r for r in _odoo_tasks(tx, source.scope) if r.synced_at is not None]
-    decisions = adr.synced(tx, source.scope, "odoo")
+    tasks = [r for r in held.tasks if r.synced_at is not None]
+    decisions = held.decisions
     ids_since = before.get("ids_since")
-    links = _task_ids(tx, tasks, since=ids_since)
+    links = _task_ids(tasks, held.promoted, since=ids_since)
     if _ids_moved(links, decisions, fetched, other=bool(found)):
         ids_since = at
     label = before.get("project")
@@ -602,15 +639,15 @@ def compare(tx: Tx, name: str, source: OdooSource, fetched: Fetched, at: dt.date
     keys = {str(row["key"]) for row in fetched.tasks if row.get("key")}
     if ids_since != at:
         keys |= {str(row["id"]) for row in fetched.tasks}
-    held = {r.external_id for r in tasks if r.done_at is None and r.archived_at is None}
+    live = {r.external_id for r in tasks if r.done_at is None and r.archived_at is None}
     rows = fetched.decisions or []
     named = {decision_key(row) for row in rows} | set(renamed(decisions, rows).values())
     kept = {r.external_id for r in decisions if r.archived_at is None}
-    if source.project_id and not fetched.project and not (fetched.tasks or rows) and held | kept:
+    if source.project_id and not fetched.project and not (fetched.tasks or rows) and live | kept:
         found.append(f"project_id {source.project_id} names no project this user may read")
     known = ids_since != at and (not kept.isdisjoint(named) or (same and bool(fetched.tasks)))
-    if len(held) > 1 and held.isdisjoint(keys) and not known:
-        found.append(f"it has none of the {len(held)} open tasks")
+    if len(live) > 1 and live.isdisjoint(keys) and not known:
+        found.append(f"it has none of the {len(live)} open tasks")
     if fetched.decisions is not None and len(kept) > 1 and kept.isdisjoint(named):
         found.append(f"it has none of the {len(kept)} decision records")
     return Comparison(
@@ -630,19 +667,18 @@ def compare(tx: Tx, name: str, source: OdooSource, fetched: Fetched, at: dt.date
 
 
 def _task_ids(
-    tx: Tx, tasks: list[records.Record], *, since: dt.datetime | None
+    tasks: list[records.Record], promoted: set[int], *, since: dt.datetime | None
 ) -> dict[str | None, str]:
-    """``{key: Odoo id}`` of the tasks whose link says it: made by the sync, never promoted to
+    """``{key: Odoo id}`` of the tasks whose link says it: made by the sync, never *promoted* to
     another task, and seen since *since* (the last move of the ids). In the others the link may
     still be an old one."""
-    made = [r for r in tasks if r.origin == ORIGIN]
-    events = records.events_for(tx, [r.id for r in made])
     found = {}
-    for rec in made:
+    for rec in tasks:
+        if rec.origin != ORIGIN or rec.id in promoted:
+            continue
         link = TASK_LINK.fullmatch(rec.body.partition("\n")[0])
         seen = rec.synced_at or rec.created_at
-        promoted = any(e.kind == "promoted" for e in events[rec.id])
-        if link and not promoted and (since is None or seen >= since):
+        if link and (since is None or seen >= since):
             found[rec.external_id] = link[1]
     return found
 
@@ -824,6 +860,7 @@ def upsert(
     rows: list[dict[str, Any]],
     cfg: Config,
     source: OdooSource,
+    held: Held,
     *,
     at: dt.datetime,
     session: str | None,
@@ -850,12 +887,11 @@ def upsert(
         raise SyncError("the source's scope is not set")
     vocab = _vocabulary(cfg, scope)
     result = SyncResult(count=len(rows))
-    existing = _odoo_tasks(tx, scope)
+    existing, events = held.tasks, held.history
     by_external: dict[str, list[records.Record]] = {}
     for rec in existing:
         if rec.external_id is not None:
             by_external.setdefault(rec.external_id, []).append(rec)
-    events = records.events_for(tx, [r.id for r in existing])
     matched: set[int] = set()
     corpus: similar.Corpus | None = None
     # the records of each row, by Odoo id: what the links are drawn between
@@ -914,6 +950,7 @@ def upsert_decisions(
     rows: list[dict[str, Any]],
     cfg: Config,
     source: OdooSource,
+    held: Held,
     *,
     at: dt.datetime,
     session: str | None,
@@ -932,7 +969,7 @@ def upsert_decisions(
         by = row.get("superseded_by_id")
         if isinstance(by, list) and by:
             replaced.setdefault(by[0], []).append(key_of[row["id"]])
-    was = renamed(adr.synced(tx, scope, "odoo"), rows)
+    was = renamed(held.decisions, rows)
     mapped: list[adr.Row] = []
     skipped: list[str] = []
     keep: set[str] = set()
@@ -953,6 +990,7 @@ def upsert_decisions(
         session=session,
         # a skipped row is still in Odoo: its record is neither refreshed nor archived as gone
         keep=keep,
+        existing=held.decisions,
     )
     result.count = len(rows)
     result.skipped = skipped
@@ -1237,14 +1275,20 @@ def _check_duplicate(
         result.duplicates.append(Duplicate(rec, found[0].record, key, found[0].similarity))
 
 
-def _odoo_tasks(tx: Tx, scope: str) -> list[records.Record]:
-    """The odoo tasks of one scope: the records of the source bound to it."""
-    rows = tx.all(
-        "SELECT * FROM records WHERE kind = 'task' AND source = 'odoo' AND scope = %(scope)s "
-        "ORDER BY id",
-        {"scope": scope},
+def _odoo_tasks(tx: Tx, scope: str, names: set[str]) -> list[records.Record]:
+    """The odoo tasks of one scope: the records of the source bound to it. Whole where the
+    ``external_id`` is one of *names*; of the others only what :data:`UNNAMED_COLUMNS` lists."""
+    of_scope = "FROM records WHERE kind = 'task' AND source = 'odoo' AND scope = %(scope)s "
+    params = {"scope": scope, "names": sorted(names)}
+    whole = tx.all(f"SELECT * {of_scope} AND external_id = ANY(%(names)s::text[])", params)
+    others = tx.all(
+        f"SELECT {UNNAMED_COLUMNS} {of_scope} "
+        "AND (external_id = ANY(%(names)s::text[])) IS NOT TRUE",
+        params,
     )
-    return [records.Record.from_row(row) for row in rows]
+    return [
+        records.Record.from_row(row) for row in sorted([*whole, *others], key=lambda r: r["id"])
+    ]
 
 
 def meta_name(source: str) -> str:
