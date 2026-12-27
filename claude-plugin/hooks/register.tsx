@@ -336,13 +336,14 @@ async function closeSession($: EngineInterface, sid: string, args: readonly stri
   return opened.exitCode === 0 ? await close() : opened
 }
 
-// What the session's record holds before the journal replaces it: '' without a record, null when kb
+// What the session's record holds before the journal replaces it, '' without a record; `error` when kb
 // could not give it.
-async function sessionNotes($: EngineInterface, sid: string): Promise<string | null> {
+async function sessionNotes($: EngineInterface, sid: string): Promise<{ notes: string } | { error: string }> {
   const options = { cwd: await $.session.root(), env: { KB_SESSION: sid }, timeoutMs: 60_000 }
   const run = await $.process.run(['kb', '--json', 'session', 'current'], options)
-  if (run.exitCode === 0) return recordBody(run.stdout)
-  return failure(run).includes('no open session') ? '' : null
+  if (run.exitCode !== 0) return failure(run).includes('no open session') ? { notes: '' } : { error: failure(run) }
+  const notes = recordBody(run.stdout)
+  return notes === null ? { error: 'the answer of kb is not the record' } : { notes }
 }
 
 // One request over this session's own transcript (prompt-cached) and the notes its record holds, then
@@ -353,9 +354,9 @@ async function writeJournal($: EngineInterface): Promise<string> {
   await update($, journal, j => ({ ...j, isWriting: true }))
   try {
     const sid = await $.session.id()
-    const notes = await sessionNotes($, sid)
-    if (notes === null) return 'kb: no journal written: the notes of this session, which it replaces, could not be read.'
-    const reply = await $.model.fork({ prompt: journalPrompt(current, notes) })
+    const held = await sessionNotes($, sid)
+    if ('error' in held) return `kb: no journal written, the notes it replaces could not be read: ${held.error}`
+    const reply = await $.model.fork({ prompt: journalPrompt(current, held.notes) })
     if (!reply.isAnswered) return `kb: no journal written (${reply.reason}).`
     const { title, body } = parseJournalReply(reply.text)
     if (title === '' || body === '') return `kb: no journal written: the reply had no title or body.\n\n${reply.text}`

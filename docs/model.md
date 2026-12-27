@@ -249,7 +249,8 @@ first by `at` and then by the order they were written; kinds:
 `created`, `edited` (payload: the changed fields and their `before` values; `pin` and `unpin` add
 their `after` values), `done`, `skip` (one
 per record and window, keyed on the window's last day), `snooze`, `shown`, `synced`, `promoted`,
-`archived`, `superseded`, `merged`, `linked`, `opened`, `closed`.
+`archived`, `superseded`, `merged`, `linked`, `opened`, `closed` (payload as `edited`, when the close
+wrote a title or a body).
 
 Relationships between records are a closed vocabulary: `RELATED`, `SUPERSEDES`, `BLOCKS`,
 `OPENED_IN`, `TOUCHED`, `PART_OF`, each with `created_at`. `kb link A TYPE B` and
