@@ -3224,17 +3224,19 @@ def session_close(
         if text is not None and text != rec.body:
             changes["body"] = text
         no_summary = not changes.get("body", rec.body).strip()
+        # the journal replaces the notes of the whole session: the event keeps what stood there
+        before = {name: getattr(rec, name) for name in changes}
         if rec.closed_at is None:
-            records.add_event(tx, rec.id, "closed", at, note=reason, session=sid)
+            payload = {"fields": sorted(before), "before": before} if before else None
+            records.add_event(tx, rec.id, "closed", at, note=reason, payload=payload, session=sid)
             rec = records.touch(
                 tx, rec.id, at, closed_at=at, reason=reason, no_summary=no_summary, **changes
             )
             return rec, "closed"
         if reason is not None and reason != rec.reason:
-            changes["reason"] = reason
+            changes["reason"], before["reason"] = reason, rec.reason
         if not changes:
             return rec, "already closed"
-        before = {name: getattr(rec, name) for name in changes}
         records.add_event(
             tx,
             rec.id,

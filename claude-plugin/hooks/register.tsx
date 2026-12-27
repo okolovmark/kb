@@ -12,6 +12,7 @@ import {
   journalPrompt,
   mergeFacts,
   parseJournalReply,
+  recordBody,
   sinceSummary,
 } from './journal'
 import { parseNode } from './node'
@@ -335,18 +336,30 @@ async function closeSession($: EngineInterface, sid: string, args: readonly stri
   return opened.exitCode === 0 ? await close() : opened
 }
 
-// One request over this session's own transcript (prompt-cached), then `kb session close` with the body.
+// What the session's record holds before the journal replaces it: '' without a record, null when kb
+// could not give it.
+async function sessionNotes($: EngineInterface, sid: string): Promise<string | null> {
+  const options = { cwd: await $.session.root(), env: { KB_SESSION: sid }, timeoutMs: 60_000 }
+  const run = await $.process.run(['kb', '--json', 'session', 'current'], options)
+  if (run.exitCode === 0) return recordBody(run.stdout)
+  return failure(run).includes('no open session') ? '' : null
+}
+
+// One request over this session's own transcript (prompt-cached) and the notes its record holds, then
+// `kb session close` with the body.
 async function writeJournal($: EngineInterface): Promise<string> {
   const current = await read($, journal)
   if (current.isWriting) return 'kb: the journal is already being written.'
   await update($, journal, j => ({ ...j, isWriting: true }))
   try {
-    const reply = await $.model.fork({ prompt: journalPrompt(current) })
+    const sid = await $.session.id()
+    const notes = await sessionNotes($, sid)
+    if (notes === null) return 'kb: no journal written: the notes of this session, which it replaces, could not be read.'
+    const reply = await $.model.fork({ prompt: journalPrompt(current, notes) })
     if (!reply.isAnswered) return `kb: no journal written (${reply.reason}).`
     const { title, body } = parseJournalReply(reply.text)
     if (title === '' || body === '') return `kb: no journal written: the reply had no title or body.\n\n${reply.text}`
 
-    const sid = await $.session.id()
     const file = `${(await $.env.get('TMPDIR')) ?? '/tmp'}/kb-journal-${sid}.md`
     await $.fs.write(file, `${body}\n`)
     const run = await closeSession($, sid, ['--title', title, '--body-file', file])

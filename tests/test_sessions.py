@@ -184,6 +184,27 @@ def test_close_sets_state_and_no_summary(kb_env, tmp_path) -> None:
     )
 
 
+def test_the_closed_event_keeps_the_notes_the_summary_replaces(kb_env) -> None:
+    created = open_session("abc")
+    kb("session", "note", "--id", "abc", "first half done")
+    kb("session", "note", "--id", "abc", "second half open")
+    notes = kb_json("show", "2026-09-14-1")["body"]
+    kb("session", "close", "--id", "abc", "--title", "Both halves", "--body", "the journal")
+    rec = kb_json("show", "2026-09-14-1")
+    assert (rec["body"], rec["events"][0]["kind"]) == ("the journal", "closed")
+    assert "second half open" in notes
+    assert rec["events"][0]["payload"] == {
+        "fields": ["body", "title"],
+        "before": {"body": notes, "title": created["title"]},
+    }
+
+    # a close that changes no text has nothing to keep
+    open_session("abc", source="resume")
+    kb("session", "close", "--id", "abc", "--reason", "exit")
+    event = kb_json("show", "2026-09-14-1")["events"][0]
+    assert (event["kind"], event["payload"]) == ("closed", None)
+
+
 def test_note_current_and_list(kb_env, monkeypatch, tmp_path) -> None:
     assert kb("session", "current", code=1).output.strip() == "Error: no open session"
     assert kb("session", "note", "x", code=1).output.strip() == "Error: no open session"

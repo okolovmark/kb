@@ -582,7 +582,9 @@ threads).
 - `kb session close [--id SESSION_ID] [--reason R] [--body TEXT|-|--body-file F] [--title T]` — the
   SessionEnd hook plus Claude's summary: `closed_at`, `reason` and a `closed` event on the first
   call. `--body` and `--title` write the narrative, then or any time later; `no_summary` follows the
-  body being empty, so a later `--body-file` clears it.
+  body being empty, so a later `--body-file` clears it. The body given replaces the one there, the
+  session's notes included; the event of the call (`closed` or `edited`) keeps the old text in its
+  `before`.
 - `kb session note [--id SESSION_ID] TEXT | --body-file F` — body += `**<today>:** TEXT`, an
   `edited` event, and `no_summary` cleared. An empty note is an error.
 - `kb session current [--scope S]` — `[id] slug (open since <ts>)` of the current session; exit 1
