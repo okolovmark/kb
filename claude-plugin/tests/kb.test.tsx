@@ -106,6 +106,9 @@ function engine(
   // what `kb --json sync team` answers, the open direct tasks `kb --json inbox` prints, and the tasks
   // `kb --json sent --all` prints (an error string: kb's error answer, as in local mode)
   team: { sync?: Record<string, unknown>; inbox?: Record<string, unknown>[]; sent?: Record<string, unknown>[] | string } = {},
+  // the body the session's record holds (undefined: kb has no record of it), what kb prints in its place
+  // when it cannot give the record, and the journal requests made
+  journals: { body?: string; broken?: string; prompts?: string[] } = {},
 ): MockClock {
   mock.env(on, { TMPDIR: '/t' })
   mock.store(on)
@@ -137,9 +140,10 @@ function engine(
   on('ui.log', () => ({ value: undefined }))
   on('fs.write', () => ({ value: undefined }))
   on('session.messages', () => ({ value: [{ role: 'assistant', text: '', toolUses: history }] }))
-  on('model.fork', () => ({
-    value: { isAnswered: true, text: 'TITLE: Mods for kb\n\nIntent: x\n\nDone:\n- y', usage: USAGE },
-  }))
+  on('model.fork', (_$, e) => {
+    journals.prompts?.push(e.prompt)
+    return { value: { isAnswered: true, text: 'TITLE: Mods for kb\n\nIntent: x\n\nDone:\n- y', usage: USAGE } }
+  })
   on('process.run', (_$, e) => {
     runs.push([...e.argv])
     const ran = (exitCode: number, stdout: string, stderr: string) => ({
@@ -165,6 +169,11 @@ function engine(
         : { date: '2026-10-07', scope: 'proj', updates: updates.open ?? [] },
     )
     const joined = e.argv.join(' ')
+    if (joined === 'kb --json session current') {
+      if (journals.broken !== undefined) return ran(0, journals.broken, '')
+      if (journals.body === undefined || e.init?.env?.KB_SESSION !== SID) return ran(1, '', 'Error: no open session\n')
+      return ran(0, JSON.stringify({ id: 2, session_id: SID, body: journals.body }), '')
+    }
     if (joined === 'kb --json sync team') {
       return ran(0, JSON.stringify(team.sync ?? { read: 2, done: [], declined: [], withdrawn: [], changes: [] }), '')
     }
@@ -510,6 +519,39 @@ test("write_journal opens a missing record in the cwd's own scope", async ($, on
     ['kb', 'session', 'open', '--id', SID, '--source', 'startup'],
     JOURNAL_CLOSE,
   ])
+})
+
+test('the journal request carries the notes of the record, which the journal replaces', async ($, on) => {
+  const runs: string[][] = []
+  const prompts: string[] = []
+  const body = '**2026-10-07:** moved the first half\n\n**2026-10-08:** left the second half open'
+  engine(on, runs, [], { list: [], calls: [] }, [], [], undefined, {}, {}, { body, prompts })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__kb__write_journal' })
+  expect(prompts.length).toBe(1)
+  expect(prompts[0]).toContain(`<notes>\n${body}\n</notes>`)
+  expect(runs).toContainEqual(JOURNAL_CLOSE)
+})
+
+test('no journal replaces notes that could not be read', async ($, on) => {
+  const runs: string[][] = []
+  const prompts: string[] = []
+  engine(on, runs, [], { list: [], calls: [] }, [], [], undefined, {}, {}, { broken: '{"id": 2, "body": "cut o', prompts })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__kb__write_journal' })
+  expect(prompts).toEqual([])
+  expect(runs.filter(argv => argv[1] === 'session')).toEqual([])
+})
+
+test('the journal is written without notes when the session has no record', async ($, on) => {
+  const runs: string[][] = []
+  const prompts: string[] = []
+  engine(on, runs, [], { list: [], calls: [] }, [], [], undefined, {}, {}, { prompts })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'mcp__kb__write_journal' })
+  expect(prompts.length).toBe(1)
+  expect(prompts[0]).not.toContain('<notes>')
+  expect(runs).toContainEqual(JOURNAL_CLOSE)
 })
 
 test('open shows the record in the same pane; the legend names the circles', async ($, on) => {

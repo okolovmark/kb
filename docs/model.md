@@ -249,7 +249,8 @@ first by `at` and then by the order they were written; kinds:
 `created`, `edited` (payload: the changed fields and their `before` values; `pin` and `unpin` add
 their `after` values), `done`, `skip` (one
 per record and window, keyed on the window's last day), `snooze`, `shown`, `synced`, `promoted`,
-`archived`, `superseded`, `merged`, `linked`, `opened`, `closed`.
+`archived`, `superseded`, `merged`, `linked`, `opened`, `closed` (payload as `edited`, when the close
+wrote a title or a body).
 
 Relationships between records are a closed vocabulary: `RELATED`, `SUPERSEDES`, `BLOCKS`,
 `OPENED_IN`, `TOUCHED`, `PART_OF`, each with `created_at`. `kb link A TYPE B` and
@@ -582,7 +583,9 @@ threads).
 - `kb session close [--id SESSION_ID] [--reason R] [--body TEXT|-|--body-file F] [--title T]` — the
   SessionEnd hook plus Claude's summary: `closed_at`, `reason` and a `closed` event on the first
   call. `--body` and `--title` write the narrative, then or any time later; `no_summary` follows the
-  body being empty, so a later `--body-file` clears it.
+  body being empty, so a later `--body-file` clears it. The body given replaces the one there, the
+  session's notes included; the event of the call (`closed` or `edited`) keeps the old text in its
+  `before`.
 - `kb session note [--id SESSION_ID] TEXT | --body-file F` — body += `**<today>:** TEXT`, an
   `edited` event, and `no_summary` cleared. An empty note is an error.
 - `kb session current [--scope S]` — `[id] slug (open since <ts>)` of the current session; exit 1
