@@ -163,10 +163,12 @@ def upsert(
     at: dt.datetime,
     session: str | None,
     keep: set[str] | frozenset[str] = frozenset(),
+    existing: list[records.Record] | None = None,
 ) -> Result:
     """Create, refresh and archive the decision records of one source in one scope, matched by
     their key (or the one a row says it had); *keep* holds the keys the source still has
-    although no row maps them (a row it skipped).
+    although no row maps them (a row it skipped). *existing* is what :func:`synced` gave a caller
+    that has read it in this transaction already.
 
     The source is the truth, so a matched record follows it in everything it says: title, body,
     state, the day accepted, the tasks and the area tags the sync gave (``synced_tags``; a tag
@@ -175,7 +177,8 @@ def upsert(
     become SUPERSEDES (replacement to replaced) and RELATED (amending to amended) edges marked
     with the sync's origin. An unchanged record is not written at all.
     """
-    existing = synced(tx, scope, origin.source)
+    if existing is None:
+        existing = synced(tx, scope, origin.source)
     gone = {rec.external_id or "": rec for rec in existing}
     result = Result(count=len(rows))
     by_key: dict[str, records.Record] = {}

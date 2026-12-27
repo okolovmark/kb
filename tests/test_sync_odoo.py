@@ -774,6 +774,43 @@ def test_unchanged_rows_leave_updated_at_alone_and_local_done_is_reopened(
     assert reopened["kinds"][-1] == "synced"
 
 
+def test_a_sync_reads_kb_once_and_the_long_parts_of_named_tasks_only(
+    kb_env, odoo: FakeOdoo
+) -> None:
+    """A scope keeps every task it ever closed, and the database may be behind a slow network."""
+    for task in odoo.tasks:
+        task["brief"] = f"the brief of {task['id']}"
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    gone = odoo.tasks.pop(0)
+    assert "1 closed" in runner.invoke(main, ["sync", "odoo"]).output
+    held = odoo_tasks(kb_env)
+    closed, every = held["KIO-1700"]["id"], {r["id"] for r in held.values()}
+
+    reads: list[tuple[str, list[dict[str, Any]]]] = []
+    real = db.Tx.all
+
+    def spy(self, query, params=None):
+        rows = real(self, query, params)
+        reads.append((query if isinstance(query, str) else query.as_string(None), rows))
+        return rows
+
+    with pytest.MonkeyPatch.context() as inner:
+        inner.setattr(db.Tx, "all", spy)
+        assert "0 updated, 0 closed" in runner.invoke(main, ["sync", "odoo"]).output
+    tasks = [r for text, rows in reads if "kind = 'task' AND source = 'odoo'" in text for r in rows]
+    assert sorted(r["id"] for r in tasks) == sorted(every)
+    assert [r["id"] for r in tasks if "brief" not in r] == [closed]
+    [events] = [rows for text, rows in reads if "SELECT * FROM events" in text]
+    assert {r["record_id"] for r in events} == every - {closed}
+
+    # back in Odoo, its brief is read again: a dry run names only what changed
+    odoo.tasks.insert(0, gone)
+    again = runner.invoke(main, ["sync", "odoo", "--dry-run"]).output
+    assert "1 updated" in again and "reopened" in again and "brief" not in again
+
+
 def test_assignee_login_resolves_the_uid_the_tasks_are_filtered_on(kb_env, odoo: FakeOdoo) -> None:
     configure(kb_env, odoo.url, assignee="dev")
     runner = CliRunner()

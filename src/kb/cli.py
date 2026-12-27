@@ -3447,7 +3447,8 @@ def _sync_source(
 
         def work(tx: Tx) -> tuple[sync_odoo.SyncResult, int | None]:
             previous = sync_odoo.read_status(tx, name) or {}
-            compared = sync_odoo.compare(tx, name, source, fetched, at)
+            held = sync_odoo.read_held(tx, name, source.scope, fetched)
+            compared = sync_odoo.compare(source, fetched, held, at)
             if compared.doubts and not (dry_run or new_source):
                 why = "; ".join(compared.doubts)
                 raise sync_odoo.RefusedError(
@@ -3460,6 +3461,7 @@ def _sync_source(
                 fetched.tasks,
                 cfg,
                 source,
+                held,
                 at=at,
                 session=app.session,
                 ids_since=compared.came_from["ids_since"],
@@ -3467,7 +3469,7 @@ def _sync_source(
             result.doubts = compared.doubts
             if fetched.decisions is not None:
                 result.decisions = sync_odoo.upsert_decisions(
-                    tx, fetched.decisions, cfg, source, at=at, session=app.session
+                    tx, fetched.decisions, cfg, source, held, at=at, session=app.session
                 )
             if dry_run:
                 raise _DryRun(result, previous.get("untracked"))
