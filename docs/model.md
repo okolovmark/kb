@@ -459,7 +459,8 @@ its addressee, whose kb takes a copy of its own; only the two of them read eithe
   deleted by raw SQL comes back at the next sync.
 
 `kb sync team [--json]` reads every other kb of the team and writes only yours, one sync at a
-time per kb (an advisory lock: a second waits for the first). It prints, when
+time per kb (an advisory lock: a second waits for the first, as in `kb sync git` and
+`kb sync odoo`; two at once would each make the same record). It prints, when
 there is anything to say, a count line and a line per change:
 
 ```

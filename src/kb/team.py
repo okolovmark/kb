@@ -305,9 +305,8 @@ def upsert(
     at: dt.datetime,
     session: str | None,
 ) -> Result:
-    """Write my side of every direct task from what the other kbs hold. One sync at a time per
-    kb: two sessions syncing at once would each make the same copy."""
-    tx.exec("SELECT pg_advisory_xact_lock(hashtext('kb_sync_team'))")
+    """Write my side of every direct task from what the other kbs hold."""
+    db.lock_sync(tx, "team")
     result = Result(read=sum(1 for p in peers.values() if p.error is None))
     result.unreadable = [f"{p.handle}: {p.error}" for p in peers.values() if p.error is not None]
     _incoming(tx, peers, result, known=list(known_scopes), today=today, at=at, session=session)

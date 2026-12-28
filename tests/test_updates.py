@@ -4,6 +4,7 @@ team's."""
 
 import json
 import subprocess
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -11,8 +12,8 @@ from typing import Any
 import pytest
 from click.testing import CliRunner, Result
 
-from conftest import READER, present
-from kb import sync_git, updates
+from conftest import READER, at_once, present
+from kb import glossary, sync_git, updates
 from kb.cli import main
 from kb.sync_git import FrontMatterError, NoteFile
 
@@ -542,3 +543,49 @@ def test_kb_updates_team_needs_a_team(kb_env, repo: Path) -> None:
     )
     refused = kb("updates", "--team", code=1)
     assert "local mode has no team server: kb updates without --team" in refused.output
+
+
+# --- two sessions at once ---------------------------------------------------------------
+
+
+def git_records(kb_env) -> list[str]:
+    rows = kb_env.sql("SELECT external_id FROM records WHERE source = 'git' ORDER BY external_id")
+    return [r["external_id"] for r in rows]
+
+
+def test_two_syncs_at_once_make_one_term(kb_env, repo: Path, monkeypatch, capsys) -> None:
+    """And neither fails: without the lock the second makes the same slug and writes nothing."""
+    at_once(monkeypatch, glossary, "synced", "sync", "git", "--scope", "proj")
+    assert capsys.readouterr().err == ""
+    assert git_records(kb_env) == ["proj:term:Pick"]
+
+
+def test_two_syncs_at_once_make_one_task(kb_env, repo: Path, monkeypatch) -> None:
+    kb("sync", "git", "--scope", "proj")  # the term is there: neither sync waits on making it
+    commit(repo, {NOTE: PG18}, "a note")
+    fetch(kb_env)
+    at_once(monkeypatch, updates, "synced", "sync", "git", "--scope", "proj")
+    assert git_records(kb_env) == ["proj:term:Pick", KEY]
+
+
+def test_a_sync_that_waited_reads_the_branch_as_it_is_now(kb_env, pg_server, repo: Path) -> None:
+    """Not as it was before the wait: without the note the other session's fetch brought, the
+    task that session made of it would be archived, and a note is a task once."""
+    kb("sync", "git", "--scope", "proj")
+    done = threading.Event()
+
+    def sync() -> None:
+        kb("sync", "git", "--scope", "proj")
+        done.set()
+
+    with pg_server.as_developer("mark") as holder:
+        holder.execute("SELECT pg_advisory_lock(hashtext('kb_sync_git'))")
+        worker = threading.Thread(target=sync)
+        worker.start()
+        assert not done.wait(1.0), "the sync ran while another held the lock"
+        commit(repo, {NOTE: PG18}, "a note")
+        fetch(kb_env)
+        holder.execute("SELECT pg_advisory_unlock(hashtext('kb_sync_git'))")
+        worker.join(30)
+    assert done.is_set()
+    assert tasks(kb_env)[KEY]["kinds"] == ["created"]

@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
-from conftest import present
+from conftest import at_once, present
 from kb import db, records, similar, sync_odoo
 from kb.cli import main
 from kb.config import load
@@ -772,6 +772,13 @@ def test_unchanged_rows_leave_updated_at_alone_and_local_done_is_reopened(
     reopened = odoo_tasks(kb_env)["KIO-1700"]
     assert "done_at" not in reopened
     assert reopened["kinds"][-1] == "synced"
+
+
+def test_two_syncs_at_once_make_one_task_each(kb_env, odoo: FakeOdoo, monkeypatch) -> None:
+    configure(kb_env, odoo.url)
+    at_once(monkeypatch, sync_odoo, "read_held", "sync", "odoo")
+    made = kb_env.sql("SELECT external_id FROM records WHERE source = 'odoo' ORDER BY id")
+    assert sorted(r["external_id"] for r in made) == ["103", "KIO-1700", "KIO-1701"]
 
 
 def test_a_sync_reads_kb_once_and_the_long_parts_of_named_tasks_only(
