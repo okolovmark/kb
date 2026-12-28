@@ -5,10 +5,12 @@ developer `mark` (the CLI's user) by admin.add_user, as kb admin add-user does. 
 `ivan`, who reads mark's database through kb_team.
 """
 
+import contextlib
 import itertools
 import os
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -20,6 +22,7 @@ import pytest
 from psycopg.rows import dict_row
 
 from kb import admin, db
+from kb.cli import main
 from kb.config import Server
 from kb.runner import Call, Completed
 
@@ -259,6 +262,33 @@ class KbEnv:
     def value(self, query: str, **params: Any) -> Any:
         rows = self.sql(query, **params)
         return next(iter(rows[0].values())) if rows else None
+
+
+def at_once(monkeypatch: pytest.MonkeyPatch, module: Any, name: str, *args: str) -> None:
+    """The CLI run twice at once with *args*, both let past *module*'s read *name* before either
+    writes; where a lock keeps the second out, the first goes on alone after a second."""
+    both = threading.Barrier(2)
+    read = getattr(module, name)
+
+    def held(*a: Any, **kw: Any) -> Any:
+        found = read(*a, **kw)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both.wait(1)
+        return found
+
+    monkeypatch.setattr(module, name, held)
+    ended: list[bool] = []
+
+    def run() -> None:  # not CliRunner: it swaps sys.stdout, which the threads share
+        main.main(list(args), standalone_mode=False)
+        ended.append(True)
+
+    workers = [threading.Thread(target=run) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(30)
+    assert ended == [True, True]
 
 
 def present(row: dict[str, Any]) -> dict[str, Any]:

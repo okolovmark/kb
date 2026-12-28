@@ -204,6 +204,13 @@ def transaction(conn: psycopg.Connection[Any], *, read_only: bool = False) -> It
         yield tx
 
 
+def lock_sync(tx: Tx, kind: str) -> None:
+    """One sync of *kind* at a time per kb: wait until another's transaction has ended. A sync
+    reads what kb holds and creates what is missing, so two at once each made the same record.
+    It goes first in the transaction, before anything the sync compares with is read."""
+    tx.exec("SELECT pg_advisory_xact_lock(hashtext(%(n)s))", {"n": f"kb_sync_{kind}"})
+
+
 # --- schema -----------------------------------------------------------------------------
 
 TABLES = (

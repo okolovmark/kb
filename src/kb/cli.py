@@ -3451,6 +3451,7 @@ def _sync_source(
         rows = fetched.tasks
 
         def work(tx: Tx) -> tuple[sync_odoo.SyncResult, int | None]:
+            db.lock_sync(tx, "odoo")
             previous = sync_odoo.read_status(tx, name) or {}
             held = sync_odoo.read_held(tx, name, source.scope, fetched)
             compared = sync_odoo.compare(source, fetched, held, at)
@@ -3525,7 +3526,8 @@ def _record_sync_failure(
         )
 
 
-GitResults = tuple[adr.Result | None, glossary.Result | None, updates.Result]
+# the branch read, then its decision records, terms and update notes
+GitResults = tuple[str, adr.Result | None, glossary.Result | None, updates.Result]
 
 
 class _GitDryRun(Exception):  # noqa: N818 - a rollback carrying its result, not an error
@@ -3629,14 +3631,17 @@ def _sync_git_source(
         tag["fetch"] = _git_fetch(cfg, source, head)
     today = calendar.today(cfg)
     try:
-        fetched = sync_git.fetch(cfg, source)
-        ref = fetched.ref
-        path = fetched.path
-
-        def holds(commit: str) -> bool:
-            return path is not None and sync_git.is_ancestor(path, commit)
 
         def work(tx: Tx) -> GitResults:
+            db.lock_sync(tx, "git")
+            # read under the lock: a branch read before another session's fetch lacks the notes
+            # that session just made tasks of, and would archive them for good
+            fetched = sync_git.fetch(cfg, source)
+            ref, path = fetched.ref, fetched.path
+
+            def holds(commit: str) -> bool:
+                return path is not None and sync_git.is_ancestor(path, commit)
+
             decisions = terms = None
             if fetched.files is not None:
                 decisions = sync_git.upsert(
@@ -3657,7 +3662,7 @@ def _sync_git_source(
                 holds=holds,
             )
             if dry_run:
-                raise _GitDryRun((decisions, terms, notes))
+                raise _GitDryRun((ref, decisions, terms, notes))
             sync_git.write_meta(
                 tx,
                 name,
@@ -3666,12 +3671,12 @@ def _sync_git_source(
                 error=None,
                 decisions=decisions.count if decisions is not None else None,
             )
-            return decisions, terms, notes
+            return ref, decisions, terms, notes
 
         try:
-            decisions, terms, notes = app.write(work)
+            ref, decisions, terms, notes = app.write(work)
         except _GitDryRun as planned:
-            decisions, terms, notes = planned.results
+            ref, decisions, terms, notes = planned.results
     except (
         sync_git.SyncError,
         click.ClickException,
