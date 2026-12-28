@@ -116,7 +116,8 @@ class Record:
     odoo_tags: list[str] = field(default_factory=list)
     # a decision record (adr): its state, the day it was accepted, the keys of its tasks, the
     # area tags a sync gave it (the ones it may take away again), and what the Odoo sync matches
-    # it by (the Odoo id) and reads its body again on (write_date)
+    # it by (the Odoo id, which a synced task has too: its link) and reads its body again on
+    # (write_date)
     state: str | None = None
     accepted_on: dt.date | None = None
     task_keys: list[str] = field(default_factory=list)

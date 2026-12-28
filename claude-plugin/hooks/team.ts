@@ -15,7 +15,7 @@ export function parseInbox(stdout: string): KbIncoming[] | null {
   const text = (value: unknown): string => (typeof value === 'string' ? value : '')
   return (found as unknown[])
     .filter((t): t is Record<string, unknown> => typeof t === 'object' && t !== null && typeof (t as { id?: unknown }).id === 'number')
-    .map(t => ({ id: t.id as number, from: text(t.from), title: text(t.title) }))
+    .map(t => ({ id: t.id as number, from: text(t.from), title: text(t.title), created: text(t.created) }))
 }
 
 // one toast line per incoming task: who sent it, what it is, and who does it

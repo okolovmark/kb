@@ -8,6 +8,8 @@ export type KbTask = {
   scope: string
   sched: string
   due: string | null
+  // where a task tracked in Odoo opens there; null on any other task
+  odoo_url: string | null
 }
 
 export type KbToday = {
@@ -41,6 +43,7 @@ export type KbIncoming = {
   id: number
   from: string
   title: string
+  created: string
 }
 
 // One direct task of `kb --json sent --all`: a task sent from here to a teammate, and where it stands
@@ -64,6 +67,8 @@ export type KbNode = {
   tags: string[]
   sched: string
   due: string | null
+  // where a task tracked in Odoo opens there; '' on any other record
+  odooUrl: string
   isDone: boolean
   urgency: { level: number; name: string; reason: string } | null
   links: { type: string; direction: string; id: number; title: string }[]
@@ -93,8 +98,10 @@ declare module 'claude-code' {
       today: KbToday | null
       // the personal list: kb's personal view, which carries the global tasks; null until kb answered
       personal: KbToday | null
-      // what the pane lists: one of the two task lists, or the tasks sent to teammates
-      list: 'project' | 'personal' | 'sent'
+      // what the pane lists: one of the two task lists, the tasks teammates sent, or the ones sent to them
+      list: 'project' | 'personal' | 'inbox' | 'sent'
+      // the open direct tasks teammates sent; null until kb answered
+      inbox: KbIncoming[] | null
       // the direct tasks sent from here, the closed ones included; null until kb answered, and when kb
       // has no team server
       sent: KbSentTask[] | null

@@ -89,7 +89,8 @@ knew none of it: the `decision` kind holds decisions below the bar of a record, 
   since the modules are read every run.
 - An unchanged decision record is not written at all, not even `synced_at`.
 - The record JSON of every kind gains `state`, `accepted_on`, `task_keys`, `synced_tags`,
-  `odoo_id` and `odoo_write_date`, empty outside decision records.
+  `odoo_id` and `odoo_write_date`, empty outside decision records (from kb 1.3.0 a synced task
+  has its `odoo_id` too, for its link).
 - A checkout whose clone left `origin/HEAD` unset fails its sync, naming
   `git remote set-head origin --auto`; the other sources still run and the exit stays 0.
 

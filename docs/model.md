@@ -216,7 +216,10 @@ Working days are Monday to Friday minus the public holidays of `[calendar] count
   <reason>`, then `+N quiet (whisper), kb next`, then the sessions closed without a summary in the
   last 7 days. `--record-shown` writes a `shown` event per printed task. `once` tasks (notices) are
   left out of the list, the `--json` tasks and the `quiet` count. `--json` also carries `others`:
-  every open task below normal, whisper and silent, listed or not. Exit 0 always.
+  every open task below normal, whisper and silent, listed or not; and each task's `odoo_url`,
+  where a task tracked in Odoo opens there, null on any other (`kb show --json` has it too): the
+  link the sync wrote in its body, or for a promoted one the id the last sync stored with the
+  source's url, while the task is open. Exit 0 always.
 - `kb next [--scope S] [--all]` — like today, down to whisper (`--all`: down to silent, every open
   task), notices left out as well; writes no `shown` events, though the lazy window `skip`s still
   happen.

@@ -177,7 +177,7 @@ A **direct task** is a task for one other developer of the team: `kb add ... --t
 it in your kb, theirs keeps a loud copy (`kb sync team`), and your record closes when they do
 theirs, or turns loud with their reason when they decline it. Only the two of you read either.
 `kb inbox` lists the ones sent to you, `kb sent` the ones you sent; in Claude Code the band's
-`sent` button lists them with where each stands.
+`inbox` button lists the first, its `sent` button the second with where each stands.
 
 A **scope** is `global`, `personal`, or the name of a project you configured, with one directory
 or several (a project's checkout for a new version of its platform beside the old one, say). What

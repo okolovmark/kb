@@ -21,6 +21,7 @@ import type { KbNotice } from '../types'
 
 const ROOT = '/p'
 const SID = 'sid-1'
+const ODOO_TASK = 'https://odoo.example.com/web#id=101&model=project.task&view_type=form'
 const TODAY = JSON.stringify({
   date: '2026-10-07',
   scope: 'proj',
@@ -28,7 +29,7 @@ const TODAY = JSON.stringify({
   no_summary: [],
   tasks: [
     { id: 207, level: 3, name: 'loud', reason: '30 working days', title: 'part standard', scope: 'proj', sched: 'age', due: null },
-    { id: 282, level: 2, name: 'normal', reason: 'decide (T+0)', title: 'payment terms', scope: 'proj', sched: 'soft', due: '2026-10-07' },
+    { id: 282, level: 2, name: 'normal', reason: 'decide (T+0)', title: 'payment terms', scope: 'proj', sched: 'soft', due: '2026-10-07', odoo_url: ODOO_TASK },
     { id: 742, level: 1, name: 'whisper', reason: '9 working days', title: 'estimate seed', scope: 'proj', sched: 'age', due: null },
     { id: 760, level: 0, name: 'silent', reason: '2 working days', title: 'fresh thread', scope: 'proj', sched: 'age', due: null },
     // the cwd view carries the global tasks too
@@ -68,7 +69,7 @@ const PANE = {
 } as const
 
 const SHOW = JSON.stringify({
-  id: 207, kind: 'task', scope: 'proj', title: 'part standard', body: 'reviewed **twice**', tags: ['ready_for_review'],
+  id: 207, kind: 'task', scope: 'proj', title: 'part standard', body: 'reviewed **twice**', tags: ['ready_for_review'], odoo_url: ODOO_TASK,
   sched: 'age', due: null, done_at: null, urgency: { level: 3, name: 'loud', reason: '30 working days' },
   links: [{ type: 'TOUCHED', direction: '<-', id: 592, title: 'requests' }],
   events: [{ kind: 'shown', at: '2026-10-07T02:33:32+00:00', note: null }],
@@ -239,7 +240,7 @@ describe('parsers', () => {
     expect(parseToday(TODAY)?.tasks.length).toBe(5)
     expect(parseToday('kb: NO MEMORY')).toBe(null)
     // the project list drops what belongs to no project, from a cwd in no scope as well
-    const view = (scope: string) => ({ id: 1, level: 0, name: 'silent', reason: '', title: scope, scope, sched: 'age', due: null })
+    const view = (scope: string) => ({ id: 1, level: 0, name: 'silent', reason: '', title: scope, scope, sched: 'age', due: null, odoo_url: null })
     const all = { date: '2026-10-07', scope: 'all', quiet: 0, noSummary: 0, tasks: ['proj', 'personal', 'other', 'global'].map(view) }
     expect(projectTasks(all).tasks.map(task => task.scope)).toEqual(['proj', 'other'])
     expect(projectTasks(all).scope).toBe('all')
@@ -664,11 +665,11 @@ const INCOMING = { id: 2701, from: 'ivan', key: 'ivan:312', scope: 'proj', title
 describe('direct tasks', () => {
   test('parsers', async () => {
     expect(parseInbox(JSON.stringify({ date: '2026-10-07', scope: 'proj', inbox: [INCOMING, { title: 'no id' }] }))).toEqual([
-      { id: 2701, from: 'ivan', title: 'Unpin [517]' },
+      { id: 2701, from: 'ivan', title: 'Unpin [517]', created: '2026-10-07' },
     ])
     expect(parseInbox(JSON.stringify({ error: 'kb server unreachable', inbox: [] }))).toBe(null)
     expect(parseInbox('not json')).toBe(null)
-    expect(incomingToast({ id: 2701, from: 'ivan', title: 'Unpin [517]' })).toBe(
+    expect(incomingToast({ id: 2701, from: 'ivan', title: 'Unpin [517]', created: '2026-10-07' })).toBe(
       'kb: task [2701] from ivan: Unpin [517]: ask Claude to do it',
     )
     const sync = {
@@ -764,9 +765,74 @@ test('the band opens the tasks sent to teammates, open ones first and the closed
   await band.unmount()
 })
 
-for (const [what, sent] of [
-  ['nothing sent', []],
-  ['no team server', 'local mode has no team server: no direct tasks'],
+test('the band opens the inbox: the tasks teammates sent, each with its sender', async ($, on) => {
+  const runs: string[][] = []
+  const inbox: Record<string, unknown>[] = [INCOMING]
+  const clock = engine(on, runs, [], { list: [], calls: [] }, [], [], undefined, {}, { inbox })
+  await $.session.start({ cwd: ROOT, surface: 'desktop', isInteractive: true })
+  expect(runs).toContainEqual(['kb', '--json', 'inbox'])
+
+  const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect((await band.find({ key: 'kb-open-inbox' }))?.props.label).toBe('inbox (1)')
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await band.press({ key: 'kb-open-inbox' })
+  expect(await pane.find({ text: 'inbox: sent to you by teammates' })).toBeDefined()
+  expect(await pane.find({ text: '1 open' })).toBeDefined()
+  expect(await pane.find({ key: 'inbox-2701' })).toBeDefined()
+  expect(await pane.find({ text: 'from ivan · 2026-10-07' })).toBeDefined()
+  expect(await pane.find({ key: 'task-207' })).toBeUndefined()
+
+  // open shows the record; back returns to the inbox
+  await pane.press({ key: 'inbox-open-2701' })
+  await clock.advance(0)
+  expect(runs).toContainEqual(['kb', '--json', 'show', '2701'])
+  expect((await pane.find({ key: 'node-today' }))?.props.label).toBe('← inbox')
+  await pane.press({ key: 'node-today' })
+  expect(await pane.find({ key: 'inbox-2701' })).toBeDefined()
+
+  // refresh reads the teammates' kbs first; the task closed meanwhile leaves, the button stays
+  inbox.length = 0
+  runs.length = 0
+  await pane.press({ key: 'inbox-refresh' })
+  await clock.advance(0)
+  expect(runs.map(argv => argv.join(' ')).slice(0, 2)).toEqual(['kb --json sync team', 'kb --json inbox'])
+  expect(await pane.find({ key: 'inbox-2701' })).toBeUndefined()
+  expect(await pane.find({ text: 'nothing teammates sent you is open' })).toBeDefined()
+  expect((await band.find({ key: 'kb-open-inbox' }))?.props.label).toBe('inbox (0)')
+
+  // → project goes back to the todo list, whose header leads back here
+  await pane.press({ key: 'inbox-back' })
+  expect(await pane.find({ key: 'task-207' })).toBeDefined()
+  await pane.press({ key: 'kb-inbox' })
+  expect(await pane.find({ text: 'inbox: sent to you by teammates' })).toBeDefined()
+  await pane.unmount()
+  await band.unmount()
+})
+
+test('a task tracked in Odoo has a link to it, on its card and in its record; another has none', async ($, on) => {
+  const runs: string[][] = []
+  const clock = engine(on, runs)
+  await $.session.start({ cwd: ROOT, surface: 'desktop', isInteractive: true })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const pane = await $.ui.mount({ ...PANE, surface })
+    // two cards are drawn, and only 282 is an Odoo task
+    expect(await pane.find({ key: 'task-207' })).toBeDefined()
+    expect(await pane.find({ key: 'task-282' })).toBeDefined()
+    const links = await pane.findAll({ type: 'Link' })
+    expect(links.map(link => [link.props.href, link.props.label])).toEqual([[ODOO_TASK, 'open in Odoo']])
+    await pane.press({ key: 'open-207' })
+    await clock.advance(0)
+    const shown = await pane.findAll({ type: 'Link' })
+    expect(shown.map(link => link.props.href)).toEqual([ODOO_TASK])
+    await pane.press({ key: 'node-today' })
+    await pane.unmount()
+  }
+  expect(parseNode(JSON.stringify({ id: 1, odoo_url: null }))?.odooUrl).toBe('')
+})
+
+for (const [what, sent, hasTeam] of [
+  ['nothing sent', [], true],
+  ['no team server', 'local mode has no team server: no direct tasks', false],
 ] as const) {
   test(`a kb with ${what} shows no sent button`, async ($, on) => {
     const runs: string[][] = []
@@ -776,6 +842,8 @@ for (const [what, sent] of [
     const band = await $.ui.mount({ ...BAND, surface: 'desktop' })
     expect(await band.find({ key: 'kb-open-personal' })).toBeDefined()
     expect(await band.find({ key: 'kb-open-sent' })).toBeUndefined()
+    // the inbox has its button with a team server, empty or not
+    expect((await band.find({ key: 'kb-open-inbox' }))?.props.label).toBe(hasTeam ? 'inbox (0)' : undefined)
     await band.unmount()
     const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
     expect(await pane.find({ key: 'kb-sent' })).toBeUndefined()
@@ -796,7 +864,7 @@ test('every 30 minutes: the team sync, a toast per answered sent task and per ne
   await clock.advance(HALF_HOUR)
   const updatesAt = runs.findIndex(argv => argv.join(' ') === 'kb --json updates')
   const syncAt = runs.findIndex(argv => argv.join(' ') === 'kb --json sync team')
-  const inboxAt = runs.findIndex(argv => argv.join(' ') === 'kb --json inbox')
+  const inboxAt = runs.map(argv => argv.join(' ')).lastIndexOf('kb --json inbox')
   expect(syncAt).toBeGreaterThan(updatesAt)
   expect(inboxAt).toBeGreaterThan(syncAt)
   expect(toasts).toEqual([])

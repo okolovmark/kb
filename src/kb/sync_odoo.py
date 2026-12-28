@@ -76,6 +76,8 @@ UNNAMED_COLUMNS = (
 )
 # the first line of a body the sync wrote
 TASK_LINK = re.compile(r"https?://\S+/web#id=(\d+)&model=project\.task&view_type=form")
+# written with a row, never named as a change: the tags the sync gave, the task's Odoo id
+BOOKKEEPING = frozenset({"odoo_tags", "odoo_id"})
 
 
 class SyncError(Exception):
@@ -720,6 +722,28 @@ def renamed(held: list[records.Record], rows: list[dict[str, Any]]) -> dict[str,
     return found
 
 
+def task_link(url: str, odoo_id: int | str) -> str:
+    """The address of a task in the web client of the Odoo at *url*."""
+    return f"{url.rstrip('/')}/web#id={odoo_id}&model=project.task&view_type=form"
+
+
+def task_url(rec: records.Record, cfg: Config) -> str | None:
+    """Where a task tracked in Odoo opens; None for any other record. A record the sync made has
+    its link in the body, which follows the task while it is open and keeps the Odoo of its day
+    once closed. A promoted one has the text its author gave it: the id the last sync stored and
+    the url of the scope's source, while it is open (a closed one's id is never renumbered)."""
+    if rec.kind != "task" or rec.source != "odoo":
+        return None
+    link = rec.body.partition("\n")[0]
+    if rec.origin == ORIGIN and TASK_LINK.fullmatch(link):
+        return link
+    if rec.odoo_id is None or rec.done_at is not None or rec.archived_at is not None:
+        return None
+    sources = cfg.sources.enabled_odoo().values()
+    url = next((s.url for s in sources if s.scope == rec.scope), None)
+    return task_link(url, rec.odoo_id) if url else None
+
+
 def _date(value: Any, cfg: Config) -> dt.date | None:
     """Odoo's ``YYYY-MM-DD`` stays a date; ``YYYY-MM-DD HH:MM:SS`` is UTC -> kb-timezone date."""
     if not value:
@@ -757,7 +781,7 @@ def desired_props(
         "anchor": anchor,
         "days": "work",
         "stage": stage_name,
-        "body": f"{source.url.rstrip('/')}/web#id={row['id']}&model=project.task&view_type=form",
+        "body": task_link(source.url, row["id"]),
     }
     if "module_names" in row or "task_type" in row:
         props["tags"], props["tag_kinds"] = row_tags(row, vocab)
@@ -1089,6 +1113,7 @@ def _create(
         extra={
             **{k: props[k] for k in AGENT_FIELDS if k in props},
             "odoo_tags": synced_tags,
+            "odoo_id": props["odoo_id"],
         },
     )
 
@@ -1098,8 +1123,9 @@ def _plan(current: records.Record, props: dict[str, Any], history: list[records.
     open questions; on a record the sync created, the link its body starts with when it is not
     the task's any more, and the title unless somebody edited the record."""
     changed = {k: props[k] for k in SYNCED_FIELDS if getattr(current, k) != props[k]}
-    if current.external_id != props["external_id"]:
-        changed["external_id"] = props["external_id"]
+    for name in ("external_id", "odoo_id"):
+        if getattr(current, name) != props[name]:
+            changed[name] = props[name]
     link = current.body.partition("\n")[0]
     if current.origin == ORIGIN and link != props["body"] and TASK_LINK.fullmatch(link):
         changed["body"] = props["body"] + current.body[len(link) :]
@@ -1136,8 +1162,7 @@ def _apply(
     if not changed and not plan.links:
         records.mark_synced(tx, current.id, at)
         return
-    # odoo_tags is bookkeeping: it changes with tags, or when a tag given by hand is Odoo's too
-    shown = sorted(k for k in changed if k != "odoo_tags")
+    shown = sorted(k for k in changed if k not in BOOKKEEPING)
     links = sorted(plan.links)
     payload: dict[str, Any] = {"changed": shown + (["links"] if links else [])}
     if links:

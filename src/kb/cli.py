@@ -1796,6 +1796,7 @@ def show(app: App, ref: str, wanted: tuple[str, ...], scope_flag: str | None) ->
         app.emit(
             {
                 **rec.to_json(),
+                "odoo_url": sync_odoo.task_url(rec, cfg),
                 "urgency": urgency_info,
                 "links": [
                     {
@@ -2340,6 +2341,7 @@ def standup(
                         "reason": r.reason,
                         "title": r.task.title,
                         "peer": team.peer_note(r.task),
+                        "odoo_url": sync_odoo.task_url(r.task, cfg),
                         "scope": r.task.scope,
                         "sched": r.task.sched,
                         "due": r.task.due.isoformat() if r.task.due else None,
@@ -2977,7 +2979,8 @@ def promote(app: App, ref: str, key: str, scope_flag: str | None) -> None:
         current = app.current_session(tx, scopes, at)
         records.add_event(tx, rec.id, "promoted", at, note=key, session=app.stamp_of(current))
         touch_session(tx, current, at, rec.id)
-        return records.touch(tx, rec.id, at, source="odoo", external_id=key)
+        # the id is of the ticket it had before, if any: the next sync writes the new one's
+        return records.touch(tx, rec.id, at, source="odoo", external_id=key, odoo_id=None)
 
     with cli_errors():
         rec = app.write(work)
