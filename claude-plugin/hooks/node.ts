@@ -28,6 +28,7 @@ export function parseNode(stdout: string): KbNode | null {
     tags: Array.isArray(r.tags) ? (r.tags as unknown[]).map(String) : [],
     sched: text(r.sched),
     due: typeof r.due === 'string' ? r.due : null,
+    odooUrl: text(r.odoo_url),
     isDone: typeof r.done_at === 'string',
     urgency:
       urgency && typeof urgency.level === 'number'

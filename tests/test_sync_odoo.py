@@ -1592,6 +1592,73 @@ def test_a_link_somebody_put_there_is_not_the_sync_s(kb_env, odoo: FakeOdoo) -> 
     assert odoo_tasks(kb_env)["KIO-1701"]["body"] == f"see {other}"
 
 
+def odoo_urls(runner: CliRunner) -> dict[int, str | None]:
+    """The link of each open task, as the pane's list reads it; kb show gives the same one."""
+    urls = {t["id"]: t["odoo_url"] for t in kb_json(runner, "next", "--all")["tasks"]}
+    for rid, url in urls.items():
+        assert kb_json(runner, "show", str(rid))["odoo_url"] == url
+    return urls
+
+
+def test_every_task_tracked_in_odoo_has_its_link(kb_env, odoo: FakeOdoo) -> None:
+    """A record the sync made, a promoted one whatever its text links to, and one whose link
+    somebody edited away; a task that is in no Odoo has none."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    link = f"{odoo.url}/web#id={{}}&model=project.task&view_type=form"
+    plain = kb_json(runner, "add", "Not a ticket", "--body", link.format(9), "--tag", "demo")["id"]
+    mine = kb_json(runner, "add", "Ship the widget", "--body", link.format(9), "--tag", "demo")
+    mine = mine["id"]  # its text names another ticket: the link is its own ticket's
+    assert runner.invoke(main, ["promote", str(mine), "KIO-1700"]).exit_code == 0
+    assert odoo_urls(runner)[mine] is None  # its id comes with the sync
+    odoo.tasks = odoo.tasks[:2]
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    made = odoo_tasks(kb_env)["KIO-1701"]["id"]
+    expected = {plain: None, mine: link.format(101), made: link.format(102)}
+    assert odoo_urls(runner) == expected
+    assert runner.invoke(main, ["edit", str(made), "--body", "my own words"]).exit_code == 0
+    assert odoo_urls(runner) == expected
+
+    # tied to another ticket, the old one's link is gone at once
+    assert runner.invoke(main, ["promote", str(mine), "KIO-9999"]).exit_code == 0
+    assert odoo_urls(runner)[mine] is None
+
+
+def test_the_odoo_id_of_a_record_from_before_is_filled_in_without_a_change(
+    kb_env, odoo: FakeOdoo
+) -> None:
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    kb_env.sql("UPDATE records SET odoo_id = NULL RETURNING id")
+    before = odoo_tasks(kb_env)
+    again = runner.invoke(main, ["sync", "odoo"])
+    assert again.output.splitlines() == ["odoo: 3 open tasks, 0 new, 0 updated, 0 closed"]
+    after = odoo_tasks(kb_env)
+    for key, rec in before.items():
+        assert after[key]["odoo_id"] is not None and "odoo_id" not in rec
+        assert after[key]["updated_at"] == rec["updated_at"] and after[key]["kinds"] == rec["kinds"]
+
+
+def test_a_closed_task_keeps_the_link_of_its_own_odoo_only(kb_env, odoo: FakeOdoo) -> None:
+    """Its id may name another task once the Odoo is a new database: the link in the body still
+    names the old one, the stored id of a promoted record names nothing."""
+    configure(kb_env, odoo.url)
+    runner = CliRunner()
+    mine = kb_json(runner, "add", "Ship the widget", "--body", "plan", "--tag", "demo")["id"]
+    assert runner.invoke(main, ["promote", str(mine), "KIO-1700"]).exit_code == 0
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    made = odoo_tasks(kb_env)["KIO-1701"]["id"]
+    odoo.tasks = [t for t in odoo.tasks if t["id"] not in (101, 102)]
+    assert runner.invoke(main, ["sync", "odoo"]).exit_code == 0
+    reconfigure(kb_env, url="http://new.example.invalid")
+    link = f"{odoo.url}/web#id=102&model=project.task&view_type=form"
+    assert kb_json(runner, "show", str(made))["done_at"] is not None
+    assert kb_json(runner, "show", str(made))["odoo_url"] == link
+    assert kb_json(runner, "show", str(mine))["done_at"] is not None
+    assert kb_json(runner, "show", str(mine))["odoo_url"] is None
+
+
 @pytest.mark.parametrize(
     ("project_id", "said"),
     [

@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, ProcessRunResult, Register } from 'claude-code'
 
-import type { Journal, KbNotice, KbSentTask, KbTask } from '../types'
+import type { Journal, KbIncoming, KbNotice, KbSentTask, KbTask } from '../types'
 import {
   EMPTY_JOURNAL,
   closePrompt,
@@ -40,10 +40,12 @@ const LISTS = {
 } as const
 type ListId = keyof typeof LISTS
 const LIST_IDS = ['project', 'personal'] as const
-// what the pane lists: a task list, or the tasks sent to teammates (`kb sent --all`)
-type PaneList = ListId | 'sent'
+// what the pane lists: a task list, the tasks teammates sent (`kb inbox`), or the ones sent to them
+// (`kb sent --all`)
+type PaneList = ListId | 'inbox' | 'sent'
 // the notices block's header and the band's count of it
 const NOTICE = { glyph: '✉', color: 'suggestion' } as const
+const ODOO_LABEL = 'open in Odoo'
 const REFRESH_MS = 5 * 60_000
 // how often a session fetches the project's default branch for new update notes, and reads the
 // team's kbs for direct tasks
@@ -64,6 +66,7 @@ const node = atom({ plugin: 'kb', key: 'node' } as const, null)
 const nodeLoading = atom({ plugin: 'kb', key: 'nodeLoading' } as const, null)
 const view = atom({ plugin: 'kb', key: 'view' } as const, null)
 const showOthers = atom({ plugin: 'kb', key: 'showOthers' } as const, false)
+const inbox = atom({ plugin: 'kb', key: 'inbox' } as const, null)
 const sent = atom({ plugin: 'kb', key: 'sent' } as const, null)
 const showClosed = atom({ plugin: 'kb', key: 'showClosed' } as const, false)
 const journal = atom({ plugin: 'kb', key: 'journal' } as const, EMPTY_JOURNAL)
@@ -79,9 +82,30 @@ function failure(run: ProcessRunResult): string {
   return (run.stderr.trim() || run.stdout.trim()).split('\n')[0]?.slice(0, 160) ?? ''
 }
 
-// the standup, the notices, which kb keeps off the standup, and the tasks sent to teammates
+// the standup, the notices, which kb keeps off the standup, and the direct tasks both ways
 async function refreshToday($: EngineInterface): Promise<void> {
-  await Promise.all([refreshStandup($), refreshNotices($), refreshSent($)])
+  await Promise.all([refreshStandup($), refreshNotices($), refreshInbox($), refreshSent($)])
+}
+
+// the open tasks teammates sent, as the last team sync left them; null when kb did not answer, and the
+// list then stays as it was
+async function refreshInbox($: EngineInterface): Promise<KbIncoming[] | null> {
+  try {
+    const run = await kb($, ['--json', 'inbox'])
+    const parsed = run.exitCode === 0 ? parseInbox(run.stdout) : null
+    if (parsed === null) $.ui.log(`kb: no inbox: ${failure(run)}`, { to: 'debug' })
+    else await update($, inbox, () => parsed)
+    return parsed
+  } catch (error) {
+    $.ui.log(`kb: no inbox: ${String(error)}`, { to: 'debug' })
+    return null
+  }
+}
+
+// The inbox has its button wherever tasks can arrive, empty or not: with a team server, which is where
+// `kb sent` answers. Local mode has neither button.
+function hasInbox(tasks: readonly KbIncoming[] | null, sentTasks: readonly KbSentTask[] | null): boolean {
+  return tasks !== null && (tasks.length > 0 || sentTasks !== null)
 }
 
 // `kb sent --all` reads each addressee's kb itself, so its states are live without a team sync; a kb
@@ -167,12 +191,8 @@ async function checkTeam($: EngineInterface): Promise<void> {
     const answered = synced.exitCode === 0 ? syncToasts(synced.stdout) : null
     if (answered === null) $.ui.log(`kb: sync team failed: ${failure(synced)}`, { to: 'debug' })
     for (const line of answered ?? []) $.ui.toast(line)
-    const run = await kb($, ['--json', 'inbox'])
-    const open = run.exitCode === 0 ? parseInbox(run.stdout) : null
-    if (open === null) {
-      $.ui.log(`kb: no inbox: ${failure(run)}`, { to: 'debug' })
-      return
-    }
+    const open = await refreshInbox($)
+    if (open === null) return
     const seen = await read($, toastedIncoming)
     const fresh = open.filter(found => !seen.includes(found.id))
     // a sent task a teammate answered changed its state
@@ -443,6 +463,7 @@ export const register: Register = on => {
     const { Box, Button, Text } = $.ui.resolve(e)
     const data = await read($, today)
     const own = await read($, personal)
+    const incoming = await read($, inbox)
     const sentTasks = await read($, sent)
     const waiting = (await read($, notices))?.length ?? 0
     const j = await read($, journal)
@@ -468,6 +489,9 @@ export const register: Register = on => {
                 label={`${LISTS.personal.label} (${own.tasks.length})`}
                 onPress={() => openPane($, 'personal')}
               />
+            )}
+            {hasInbox(incoming, sentTasks) && (
+              <Button key="kb-open-inbox" label={`inbox (${incoming?.length ?? 0})`} onPress={() => openPane($, 'inbox')} />
             )}
             {sentTasks !== null && sentTasks.length > 0 && (
               <Button
@@ -499,11 +523,12 @@ export const register: Register = on => {
     )
   })
 
-  // the list view: a record view takes the pane while one is open, the sent view while it is the list
+  // the list view: a record view takes the pane while one is open, the inbox and the sent view while
+  // either is the list
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     const listId = await read($, list)
-    if ((await read($, view)) !== null || listId === 'sent') return next(e)
-    const { Box, Button, Text } = $.ui.resolve(e)
+    if ((await read($, view)) !== null || listId === 'inbox' || listId === 'sent') return next(e)
+    const { Box, Button, Link, Text } = $.ui.resolve(e)
     const otherId: ListId = listId === 'project' ? 'personal' : 'project'
     const lists = { project: await read($, today), personal: await read($, personal) }
     const data = lists[listId]
@@ -511,6 +536,7 @@ export const register: Register = on => {
     const armedId = await read($, armed)
     const busyId = await read($, busy)
     const isOthersShown = await read($, showOthers)
+    const incoming = await read($, inbox)
     const sentTasks = await read($, sent)
     if (data === null) return <Text dimColor>kb: no standup (kb on PATH? the kb server reachable: kb status)</Text>
     const counts = countByLevel(data.tasks)
@@ -554,7 +580,10 @@ export const register: Register = on => {
           <Text dimColor={task.due === null} color={task.due !== null ? 'yellow' : undefined}>
             {task.reason}
           </Text>
-          {controls(task)}
+          <Box flexDirection="row" columnGap={1} alignItems="center">
+            {task.odoo_url && <Link href={task.odoo_url} label={ODOO_LABEL} />}
+            {controls(task)}
+          </Box>
         </Box>
       </Box>
     )
@@ -600,6 +629,9 @@ export const register: Register = on => {
           </Box>
           <Box flexDirection="row" columnGap={1} alignItems="center">
             <Button key="kb-switch" label={`→ ${LISTS[otherId].label}`} onPress={() => update($, list, () => otherId)} />
+            {hasInbox(incoming, sentTasks) && (
+              <Button key="kb-inbox" label="→ inbox" onPress={() => update($, list, () => 'inbox')} />
+            )}
             {sentTasks !== null && sentTasks.length > 0 && (
               <Button key="kb-sent" label="→ sent" onPress={() => update($, list, () => 'sent')} />
             )}
@@ -640,6 +672,50 @@ export const register: Register = on => {
               {(group.style.level > 0 || isOthersShown) && group.tasks.map(card)}
             </Box>
           ))}
+      </Box>
+    )
+  })
+
+  // the inbox view: the open direct tasks teammates sent; done and snooze are in the record it opens
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if ((await read($, view)) !== null || (await read($, list)) !== 'inbox') return next(e)
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const tasks = await read($, inbox)
+    const hasCards = e.surface !== 'terminal'
+
+    const card = (task: KbIncoming) => (
+      <Box
+        key={`inbox-${task.id}`}
+        flexDirection="column"
+        rowGap={hasCards ? 1 : 0}
+        borderStyle={hasCards ? 'round' : undefined}
+        borderDimColor={hasCards ? true : undefined}
+      >
+        <Box flexDirection="row" columnGap={1}>
+          <Text dimColor>{`[${task.id}]`}</Text>
+          <Text>{task.title}</Text>
+        </Box>
+        <Box flexDirection="row" columnGap={2} rowGap={1} justifyContent="space-between" alignItems="center" flexWrap="wrap">
+          <Text dimColor>{task.created !== '' ? `from ${task.from} · ${task.created}` : `from ${task.from}`}</Text>
+          <Button key={`inbox-open-${task.id}`} label="open" onPress={() => openNode($, task.id)} />
+        </Box>
+      </Box>
+    )
+
+    return (
+      <Box flexDirection="column" rowGap={1}>
+        <Box key="inbox-head" flexDirection="row" columnGap={1} justifyContent="space-between" alignItems="center">
+          <Box flexDirection="column">
+            <Text bold>inbox: sent to you by teammates</Text>
+            <Text dimColor>{tasks === null ? 'kb answered no inbox: kb status' : `${tasks.length} open`}</Text>
+          </Box>
+          <Box flexDirection="row" columnGap={1} alignItems="center">
+            <Button key="inbox-back" label="→ project" onPress={() => update($, list, () => 'project')} />
+            <Button key="inbox-refresh" label="refresh" onPress={() => soon($, () => checkTeam($))} />
+          </Box>
+        </Box>
+        {tasks?.length === 0 && <Text dimColor>nothing teammates sent you is open</Text>}
+        {(tasks ?? []).map(card)}
       </Box>
     )
   })
@@ -727,12 +803,13 @@ export const register: Register = on => {
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
     const viewing = await read($, view)
     if (viewing === null) return next(e)
-    const { Box, Button, Markdown, Text } = $.ui.resolve(e)
+    const { Box, Button, Link, Markdown, Text } = $.ui.resolve(e)
     const shown = await read($, node)
     const loading = await read($, nodeLoading)
     const armedId = await read($, armed)
+    const from = await read($, list)
     const back = (
-      <Button key="node-today" label={(await read($, list)) === 'sent' ? '← sent' : '← today'} onPress={() => backToToday($)} />
+      <Button key="node-today" label={from === 'inbox' || from === 'sent' ? `← ${from}` : '← today'} onPress={() => backToToday($)} />
     )
     if (shown?.id !== viewing) {
       return (
@@ -773,6 +850,7 @@ export const register: Register = on => {
                 <Button key="node-week" label="+7d" onPress={() => soon($, () => act($, shown, 'week'))} />
               </Box>
             ))}
+          {shown.odooUrl !== '' && <Link href={shown.odooUrl} label={ODOO_LABEL} />}
         </Box>
         <Box key="node-head" flexDirection="column">
           <Box flexDirection="row" columnGap={1}>
